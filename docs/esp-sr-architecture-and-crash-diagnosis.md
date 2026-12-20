@@ -654,7 +654,7 @@ tmux kill-session -t scfmr
 
 - **背景**：`wake_word_task` 与 `camera_task` 同驻 core 1 单线程协作执行器，且从 boot 起常驻并发。WakeNet 检测每 32 ms chunk 需 ~11–13 ms；`Cascade::scan_around_centroid` 对 96 px ROI 做多尺度（1.0/1.4/1.96×）扫描约 3k 个窗口，单次连续阻塞 180–350 ms，cascade 期间 WakeNet 完全得不到调度。最坏重叠窗口恰是唤醒后的 `Attention::Listening`（camera 以画面中心为 ROI 触发 cascade）与运动候选期（每 16 帧 / ~1.2 s 一次）。
 - **API（`crates/tracker/src/cascade.rs`，无分配、无 unsafe）**：
-  - 新增 `CentroidScan<'a>`：借用 `&'a Cascade` 与 `&'a mut CascadeScratch`，保存 ROI 尺寸/偏移、当前 scale、`(wx, wy)` 光标与最佳 `Detection`。`Camp` 初始化时一次性完成 ROI luma 提取与两幅积分图（短、不可让出），每步只做窗口评估。
+  - 新增 `CentroidScan<'a>`：借用 `&'a Cascade` 与 `&'a mut CascadeScratch`，保存 ROI 尺寸/偏移、当前 scale、`(wx, wy)` 光标与最佳 `Detection`。`begin` 初始化时一次性完成 ROI luma 提取与两幅积分图（短、不可让出），每步只做窗口评估。
   - `Cascade::scan_around_centroid_begin(frame, fw, fh, centroid, roi_dim, scratch) -> Result<CentroidScan<'a>, &'a mut CascadeScratch>`：ROI 无效/帧截断/初始 scale 不合法时通过 `Err(scratch)` 原样归还 scratch（沿用 `Box::leak` 的 `'static mut` 槽位，无需 `unsafe` 或重新分配）。
   - `CentroidScan::step(max_windows) -> ScanStep::{Pending{evaluated}, Done(Option<FaceDetection>)}`：每次最多评估 `max_windows` 个窗口（clamp ≥1），复用与 `scan` 相同的 `evaluate`/`better` 规则与 scale 步进。
   - `CentroidScan::into_parts() -> (&'a mut CascadeScratch, Option<FaceDetection>)`：扫描结束归还 scratch + 结果。
