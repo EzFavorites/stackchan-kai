@@ -77,7 +77,7 @@ use esp_hal::{
 use stackchan_core::{TargetCandidate, TrackingMotion, TrackingObservation};
 use tracker::{
     FRONTAL_FACE, Motion, Tracker, TrackerConfig,
-    cascade::{CascadeScratch, FaceDetection},
+    cascade::{CascadeScratch, CentroidScan, FaceDetection, ScanStep},
 };
 
 use crate::board::SharedI2c;
@@ -388,15 +388,23 @@ pub async fn run_camera_task(p: CameraPeripherals) -> ! {
     /// drifts a few cells.
     const CASCADE_ROI_DIM: u16 = 96;
 
-    /// Run the cascade only every Nth frame.
+    /// Run the cascade only every Nth frame (trigger cadence).
     ///
-    /// The cascade scan is synchronous in the cooperative embassy
-    /// scheduler — for the duration of a scan, no other task runs.
-    /// On-device timing (2026-12-20) puts one ROI scan at ~243-258 ms
-    /// (the earlier ~80-100 ms estimate was ~2.5× low). With `N = 16`
-    /// the duty cycle is ~14 % at the measured ~8.7 fps capture rate;
-    /// the trade is engagement lock latency (3 hits × 16 frames).
+    /// One ROI sweep costs ~243-258 ms of core-1 time on device and
+    /// is driven as a [`CentroidScan`] in bounded slices from the
+    /// camera wait loop (see [`CASCADE_SLICE_WINDOWS`]) so it never
+    /// monopolises the executor and starves `WakeNet` detection. With
+    /// `N = 16` the duty cycle is ~14 % at the measured ~8.7 fps
+    /// capture rate; the trade is engagement lock latency
+    /// (3 hits × 16 frames).
     const CASCADE_PERIOD: u8 = 16;
+
+    /// Candidate windows evaluated per cooperative slice while the
+    /// camera waits for the next DMA frame. A full 96-px ROI sweep is
+    /// ~3k windows; 32 windows ≈ 2–3 ms per slice, keeping `WakeNet`
+    /// detect latency bounded while the sweep still completes inside
+    /// a handful of camera frames.
+    const CASCADE_SLICE_WINDOWS: u32 = 32;
 
     // Tracker: block-grid motion analysis on each captured frame.
     // Algorithm tuning (P-gain, block thresholds, dead zones, ...)
@@ -412,8 +420,15 @@ pub async fn run_camera_task(p: CameraPeripherals) -> ! {
     // every frame. `Box::leak` hands us a `&'static mut` view that
     // matches the camera task's lifetime — the rest of the firmware
     // never touches this buffer.
-    let cascade_scratch: &'static mut CascadeScratch =
-        alloc::boxed::Box::leak(alloc::boxed::Box::new(CascadeScratch::new()));
+    // Scratch slot alternates between idle (`Some`) and owned by an
+    // in-flight resumable scan (`pending_cascade`, slot `None`). The
+    // scan hands the `'static mut` back through `into_parts` when it
+    // finishes, so no allocation happens per sweep and no unsafe is
+    // needed to keep the borrow across camera frames.
+    let mut cascade_scratch: Option<&'static mut CascadeScratch> = Some(alloc::boxed::Box::leak(
+        alloc::boxed::Box::new(CascadeScratch::new()),
+    ));
+    let mut pending_cascade: Option<CentroidScan<'static>> = None;
     // Frame counter mod `CASCADE_PERIOD` — the cascade runs only on
     // ticks where this == 0.
     let mut cascade_phase: u8 = 0;
@@ -432,6 +447,8 @@ pub async fn run_camera_task(p: CameraPeripherals) -> ! {
     let mut perf_copy_us: u64 = 0;
     let mut perf_cascade_us: u64 = 0;
     let mut perf_cascade_n: u32 = 0;
+    let mut perf_cascade_slices: u32 = 0;
+    let mut perf_cascade_slice_max_us: u64 = 0;
     let mut perf_frames: u32 = 0;
     let mut perf_frame_t0 = Instant::now();
 
@@ -480,6 +497,31 @@ pub async fn run_camera_task(p: CameraPeripherals) -> ! {
         loop {
             if transfer.is_done() {
                 break;
+            }
+            // Drive one bounded slice of any in-flight face cascade
+            // while the next frame's DMA fills, then sleep 1 ms so the
+            // co-located WakeNet task gets a real scheduling quantum.
+            // Before slicing, the synchronous 180–300 ms sweep starved
+            // WakeNet for its whole duration and back-pressured the
+            // audio task.
+            if let Some(mut scan) = pending_cascade.take() {
+                let ps0 = Instant::now();
+                let step = scan.step(CASCADE_SLICE_WINDOWS);
+                let slice_us = ps0.elapsed().as_micros();
+                perf_cascade_us += slice_us;
+                perf_cascade_slices += 1;
+                if slice_us > perf_cascade_slice_max_us {
+                    perf_cascade_slice_max_us = slice_us;
+                }
+                match step {
+                    ScanStep::Pending { .. } => pending_cascade = Some(scan),
+                    ScanStep::Done(_) => {
+                        let (scratch, det) = scan.into_parts();
+                        cascade_scratch = Some(scratch);
+                        last_face = det;
+                        perf_cascade_n += 1;
+                    }
+                }
             }
             // 1 ms granularity is well below the ~33 ms inter-frame
             // period and well above the embassy timer tick — accurate
@@ -575,22 +617,33 @@ pub async fn run_camera_task(p: CameraPeripherals) -> ! {
                 .or_else(|| listening.then_some((0.0, 0.0)));
             match (scan_centroid, scoring_frame) {
                 (Some(centroid), true) => {
-                    let pc0 = Instant::now();
-                    #[allow(
-                        clippy::cast_possible_truncation,
-                        reason = "FRAME_WIDTH=320, FRAME_HEIGHT=240; both fit u16 trivially"
-                    )]
-                    let det = FRONTAL_FACE.scan_around_centroid(
-                        view,
-                        FRAME_WIDTH as u16,
-                        FRAME_HEIGHT as u16,
-                        centroid,
-                        CASCADE_ROI_DIM,
-                        cascade_scratch,
-                    );
-                    perf_cascade_us += pc0.elapsed().as_micros();
-                    perf_cascade_n += 1;
-                    last_face = det;
+                    // Start a resumable sweep; the wait-loop slices
+                    // drive it to completion over the following camera
+                    // frames and publish `last_face` once Done. Skip
+                    // if an earlier sweep is somehow still outstanding.
+                    if pending_cascade.is_none()
+                        && let Some(scratch) = cascade_scratch.take()
+                    {
+                        #[allow(
+                            clippy::cast_possible_truncation,
+                            reason = "FRAME_WIDTH=320, FRAME_HEIGHT=240; both fit u16 trivially"
+                        )]
+                        let (fw, fh) = (FRAME_WIDTH as u16, FRAME_HEIGHT as u16);
+                        match FRONTAL_FACE.scan_around_centroid_begin(
+                            view,
+                            fw,
+                            fh,
+                            centroid,
+                            CASCADE_ROI_DIM,
+                            scratch,
+                        ) {
+                            Ok(scan) => pending_cascade = Some(scan),
+                            Err(scratch) => {
+                                cascade_scratch = Some(scratch);
+                                last_face = None;
+                            }
+                        }
+                    }
                 }
                 (Some(_), false) => {
                     // Mid-cascade-period: keep `last_face` from the
@@ -598,9 +651,14 @@ pub async fn run_camera_task(p: CameraPeripherals) -> ! {
                     // sees a stable signal.
                 }
                 (None, _) => {
-                    // No motion and not listening → forget the last
-                    // face; engagement releases through the natural
-                    // miss path.
+                    // No motion and not listening → cancel any
+                    // in-flight sweep (recovering the scratch) and
+                    // forget the last face; engagement releases
+                    // through the natural miss path.
+                    if let Some(scan) = pending_cascade.take() {
+                        let (scratch, _) = scan.into_parts();
+                        cascade_scratch = Some(scratch);
+                    }
                     last_face = None;
                 }
             }
@@ -631,19 +689,27 @@ pub async fn run_camera_task(p: CameraPeripherals) -> ! {
             perf_frames += 1;
             if perf_frames >= 32 {
                 defmt::info!(
-                    "camera: perf frames={=u32} frame_ms={=u64} copy_us_avg={=u64} tracker_us_avg={=u64} cascade_n={=u32} cascade_us_avg={=u64}",
+                    "camera: perf frames={=u32} frame_ms={=u64} copy_us_avg={=u64} tracker_us_avg={=u64} cascade_n={=u32} cascade_us_avg={=u64} cascade_slices={=u32} cascade_slice_max_us={=u64}",
                     perf_frames,
                     perf_frame_t0.elapsed().as_millis() / u64::from(perf_frames),
                     perf_copy_us / u64::from(perf_frames),
                     perf_tracker_us / u64::from(perf_frames),
                     perf_cascade_n,
-                    if perf_cascade_n == 0 { 0 } else { perf_cascade_us / u64::from(perf_cascade_n) },
+                    if perf_cascade_n == 0 {
+                        0
+                    } else {
+                        perf_cascade_us / u64::from(perf_cascade_n)
+                    },
+                    perf_cascade_slices,
+                    perf_cascade_slice_max_us,
                 );
                 perf_frames = 0;
                 perf_tracker_us = 0;
                 perf_copy_us = 0;
                 perf_cascade_us = 0;
                 perf_cascade_n = 0;
+                perf_cascade_slices = 0;
+                perf_cascade_slice_max_us = 0;
                 perf_frame_t0 = Instant::now();
             }
 

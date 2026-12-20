@@ -637,6 +637,206 @@ pub struct FaceDetection {
     pub stages_passed: u16,
 }
 
+/// Result of one [`CentroidScan::step`] slice.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ScanStep {
+    /// The window quota was exhausted before the sweep finished; call
+    /// [`CentroidScan::step`] again to continue where it left off.
+    Pending {
+        /// Candidate windows evaluated in this slice.
+        evaluated: u32,
+    },
+    /// Every scale and position was evaluated; carries the best
+    /// detection found (if any).
+    Done(Option<FaceDetection>),
+}
+
+/// Resumable form of [`Cascade::scan_around_centroid`].
+///
+/// The scanner owns the ROI's integral images inside a caller-provided
+/// [`CascadeScratch`] and evaluates candidate windows in bounded
+/// slices via [`step`](Self::step). The firmware's camera task drives
+/// it between camera DMA waits so a 180–300 ms QVGA ROI scan no longer
+/// monopolises the core-1 executor (and starves the co-located wake
+/// word detector) for its whole duration.
+///
+/// The caller recovers the borrowed scratch with
+/// [`into_parts`](Self::into_parts) once `step` returns
+/// [`ScanStep::Done`]; passing the scratch in via `Err` on
+/// [`Cascade::scan_around_centroid_begin`] keeps reuse allocation-free.
+pub struct CentroidScan<'a> {
+    /// Cascade whose base window / stages are evaluated.
+    cascade: &'a Cascade,
+    /// Scratch holding this ROI's luma + integral images; recovered
+    /// via [`into_parts`](Self::into_parts).
+    scratch: &'a mut CascadeScratch,
+    /// ROI left edge in frame pixels.
+    roi_x: u16,
+    /// ROI top edge in frame pixels.
+    roi_y: u16,
+    /// ROI width in pixels (source plane width for the integral view).
+    roi_w: u16,
+    /// ROI height in pixels (source plane height for the integral view).
+    roi_h: u16,
+    /// Full frame width, for normalising the centroid to `[-1, 1]`.
+    frame_w: u16,
+    /// Full frame height, for normalising the centroid to `[-1, 1]`.
+    frame_h: u16,
+    /// Current scan scale in Q16.16 base-window multiples.
+    scale_q16: u32,
+    /// Multiplier between consecutive scales in Q16.16.
+    step_q16: u32,
+    /// Inclusive upper scale bound in Q16.16.
+    max_scale_q16: u32,
+    /// Slide step between window positions, in pixels.
+    pixel_step: u16,
+    /// Scaled window width at the current scale.
+    win_w: u16,
+    /// Scaled window height at the current scale.
+    win_h: u16,
+    /// Last valid window left coordinate at the current scale.
+    max_x: u16,
+    /// Last valid window top coordinate at the current scale.
+    max_y: u16,
+    /// Cursor: current window left coordinate.
+    wx: u16,
+    /// Cursor: current window top coordinate.
+    wy: u16,
+    /// True once every scale/position has been visited.
+    finished: bool,
+    /// Best-scoring window seen so far (ROI-local coordinates).
+    best: Option<Detection>,
+}
+
+impl<'a> CentroidScan<'a> {
+    /// Load window bounds for the current `scale_q16`, or return
+    /// `false` when the scale is past the range / doesn't fit the ROI.
+    const fn load_current_scale(&mut self) -> bool {
+        if self.scale_q16 > self.max_scale_q16 {
+            return false;
+        }
+        let win_w = scale_dim(self.cascade.window_w, self.scale_q16);
+        let win_h = scale_dim(self.cascade.window_h, self.scale_q16);
+        if win_w == 0 || win_h == 0 || win_w > self.roi_w || win_h > self.roi_h {
+            return false;
+        }
+        self.win_w = win_w;
+        self.win_h = win_h;
+        self.max_x = self.roi_w - win_w;
+        self.max_y = self.roi_h - win_h;
+        self.wx = 0;
+        self.wy = 0;
+        true
+    }
+
+    /// Advance the scan cursor to the next `(scale, wx, wy)` position.
+    /// Returns `false` once every scale/position has been visited.
+    fn advance_position(&mut self) -> bool {
+        let next_x = self.wx.saturating_add(self.pixel_step);
+        if next_x <= self.max_x {
+            self.wx = next_x;
+            return true;
+        }
+        let next_y = self.wy.saturating_add(self.pixel_step);
+        if next_y <= self.max_y {
+            self.wx = 0;
+            self.wy = next_y;
+            return true;
+        }
+        let next_scale =
+            (u64::from(self.scale_q16) * u64::from(self.step_q16)) / u64::from(Q16_ONE);
+        let next_u32 = u32::try_from(next_scale).unwrap_or(u32::MAX);
+        if next_u32 <= self.scale_q16 {
+            return false;
+        }
+        self.scale_q16 = next_u32;
+        self.load_current_scale()
+    }
+
+    /// Translate the best ROI-local detection to frame coordinates.
+    fn best_detection(&self) -> Option<FaceDetection> {
+        let det = self.best?;
+        let frame_x = self.roi_x + det.x;
+        let frame_y = self.roi_y + det.y;
+        // Centre = top-left + half the window. `libm::fmaf` keeps
+        // the rounding error tighter than the explicit form; native
+        // `mul_add` isn't available on `no_std` Xtensa.
+        let cx = libm::fmaf(f32::from(det.w), 0.5, f32::from(frame_x));
+        let cy = libm::fmaf(f32::from(det.h), 0.5, f32::from(frame_y));
+        let inv_frame_w = 1.0_f32 / f32::from(self.frame_w);
+        let inv_frame_h = 1.0_f32 / f32::from(self.frame_h);
+        let nx = libm::fmaf(cx * inv_frame_w, 2.0, -1.0);
+        let ny = libm::fmaf(cy * inv_frame_h, 2.0, -1.0);
+        Some(FaceDetection {
+            centroid: (nx, ny),
+            frame_rect: (frame_x, frame_y, det.w, det.h),
+            stages_passed: det.stages_passed,
+        })
+    }
+
+    /// Evaluate at most `max_windows` candidate windows (clamped to
+    /// at least one), then return so the caller can yield to other
+    /// tasks before resuming.
+    #[must_use]
+    pub fn step(&mut self, max_windows: u32) -> ScanStep {
+        if self.finished {
+            return ScanStep::Done(self.best_detection());
+        }
+        let budget = max_windows.max(1);
+        let mut evaluated: u32 = 0;
+        while evaluated < budget {
+            // Rebuild the lightweight view handle each window so the
+            // immutable borrow of `scratch` ends before the mutable
+            // cursor advance below.
+            let passed = {
+                let view = IntegralView {
+                    sum: &self.scratch.sum[..],
+                    sum_sq: &self.scratch.sum_sq[..],
+                    width: self.roi_w,
+                    height: self.roi_h,
+                };
+                self.cascade
+                    .evaluate(&view, self.wx, self.wy, self.scale_q16)
+            };
+            if let Some(stages_passed) = passed {
+                let det = Detection {
+                    x: self.wx,
+                    y: self.wy,
+                    w: self.win_w,
+                    h: self.win_h,
+                    scale_q16: self.scale_q16,
+                    stages_passed,
+                };
+                match self.best {
+                    None => self.best = Some(det),
+                    Some(prev) if better(&det, &prev) => self.best = Some(det),
+                    Some(_) => {}
+                }
+            }
+            evaluated += 1;
+            if !self.advance_position() {
+                self.finished = true;
+                break;
+            }
+        }
+        if self.finished {
+            ScanStep::Done(self.best_detection())
+        } else {
+            ScanStep::Pending { evaluated }
+        }
+    }
+
+    /// Recover the borrowed scratch buffer together with the best
+    /// detection found so far. Intended for calling after [`step`]
+    /// returned [`ScanStep::Done`].
+    #[must_use]
+    pub fn into_parts(self) -> (&'a mut CascadeScratch, Option<FaceDetection>) {
+        let det = self.best_detection();
+        let Self { scratch, .. } = self;
+        (scratch, det)
+    }
+}
+
 impl Cascade {
     /// Scan a region around a normalised centroid for faces.
     ///
@@ -647,6 +847,12 @@ impl Cascade {
     /// clamps it to [`MAX_ROI`] and to the frame bounds, so callers
     /// can pass a comfortably large value (e.g. 96) without worrying
     /// about edge cases.
+    ///
+    /// Runs the whole scan synchronously; cooperative callers that
+    /// cannot block for 180–300 ms should use
+    /// [`scan_around_centroid_begin`](Self::scan_around_centroid_begin)
+    /// plus [`CentroidScan::step`] slices instead (this function is
+    /// that loop with an unbounded slice).
     ///
     /// Returns `Some(FaceDetection)` if any window inside the ROI
     /// passed every cascade stage. `None` otherwise.
@@ -660,8 +866,52 @@ impl Cascade {
         roi_dim: u16,
         scratch: &mut CascadeScratch,
     ) -> Option<FaceDetection> {
-        let (roi_x, roi_y, roi_w, roi_h) =
-            roi_around_centroid(frame_w, frame_h, centroid_norm, roi_dim)?;
+        let Ok(mut scan) = self.scan_around_centroid_begin(
+            frame,
+            frame_w,
+            frame_h,
+            centroid_norm,
+            roi_dim,
+            scratch,
+        ) else {
+            return None;
+        };
+        loop {
+            match scan.step(u32::MAX) {
+                ScanStep::Done(det) => return det,
+                ScanStep::Pending { .. } => {}
+            }
+        }
+    }
+
+    /// Begin a resumable [`CentroidScan`] around a normalised centroid.
+    ///
+    /// Performs the short, non-yielding setup (ROI luma extraction +
+    /// integral images, a few ms at most), then returns a scanner whose
+    /// [`CentroidScan::step`] evaluates a caller-bounded number of
+    /// candidate windows per call.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(scratch)` with the borrowed scratch handed back
+    /// unchanged when the ROI is degenerate (zero-sized frame or
+    /// `roi_dim`), the frame buffer is truncated, or the initial scale
+    /// doesn't fit the ROI. Callers reuse the returned scratch for the
+    /// next scan without reallocating.
+    pub fn scan_around_centroid_begin<'a>(
+        &'a self,
+        frame: &[u8],
+        frame_w: u16,
+        frame_h: u16,
+        centroid_norm: (f32, f32),
+        roi_dim: u16,
+        scratch: &'a mut CascadeScratch,
+    ) -> Result<CentroidScan<'a>, &'a mut CascadeScratch> {
+        let Some((roi_x, roi_y, roi_w, roi_h)) =
+            roi_around_centroid(frame_w, frame_h, centroid_norm, roi_dim)
+        else {
+            return Err(scratch);
+        };
 
         // Extract the luma plane for the ROI.
         let stride = usize::from(frame_w);
@@ -673,58 +923,57 @@ impl Cascade {
                 let fy = usize::from(roi_y) + py;
                 let off = (fy * stride + fx) * BYTES_PER_PIXEL;
                 if off + 1 >= frame.len() {
-                    return None;
+                    return Err(scratch);
                 }
                 let pix = (u16::from(frame[off]) << 8) | u16::from(frame[off + 1]);
                 scratch.luma[py * roi_pixels_x + px] = crate::luma::luma_from_rgb565(pix);
             }
         }
 
-        // Build the integral views over the ROI.
-        let view = IntegralView::from_luma(
-            &scratch.luma[..roi_pixels_x * roi_pixels_y],
+        // Build the integral images over the ROI once; `step` rebuilds
+        // the cheap two-slice handle over these buffers on each call.
+        let built_ok = {
+            let view = IntegralView::from_luma(
+                &scratch.luma[..],
+                roi_w,
+                roi_h,
+                &mut scratch.sum,
+                &mut scratch.sum_sq,
+            );
+            view.is_some()
+        };
+        if !built_ok {
+            return Err(scratch);
+        }
+
+        let scale_q16 = SCAN_MIN_SCALE_Q16.max(Q16_ONE);
+        let mut scan = CentroidScan {
+            cascade: self,
+            scratch,
+            roi_x,
+            roi_y,
             roi_w,
             roi_h,
-            &mut scratch.sum,
-            &mut scratch.sum_sq,
-        )?;
-
-        // Multi-scale scan. Tuning constants (`SCAN_*`) were chosen
-        // from on-device profiling on CoreS3: the original `1.0×–3.0×`
-        // sweep at `1.2×` step + 2 px stride averaged ~500 ms per
-        // ROI, ~14× over the 30 FPS budget. The current defaults are
-        // ~6× tighter and bring the worst case down to a usable
-        // budget without losing detection on typical interaction
-        // distances. See cascade module-level docs for the empirical
-        // rationale.
-        let det = self.scan(
-            &view,
-            SCAN_MIN_SCALE_Q16,
-            SCAN_MAX_SCALE_Q16,
-            SCAN_SCALE_STEP_Q16,
-            SCAN_PIXEL_STEP,
-        )?;
-
-        // Translate ROI-local detection to frame coordinates and
-        // normalise the centroid. `libm::fmaf` keeps the rounding
-        // error tighter than `(cx / w) * 2.0 - 1.0`; native `mul_add`
-        // isn't available on `no_std` Xtensa.
-        let frame_x = roi_x + det.x;
-        let frame_y = roi_y + det.y;
-        // Centre = top-left + half the window. `libm::fmaf` keeps
-        // the rounding error tighter than the explicit form; native
-        // `mul_add` isn't available on `no_std` Xtensa.
-        let cx = libm::fmaf(f32::from(det.w), 0.5, f32::from(frame_x));
-        let cy = libm::fmaf(f32::from(det.h), 0.5, f32::from(frame_y));
-        let inv_frame_w = 1.0_f32 / f32::from(frame_w);
-        let inv_frame_h = 1.0_f32 / f32::from(frame_h);
-        let nx = libm::fmaf(cx * inv_frame_w, 2.0, -1.0);
-        let ny = libm::fmaf(cy * inv_frame_h, 2.0, -1.0);
-        Some(FaceDetection {
-            centroid: (nx, ny),
-            frame_rect: (frame_x, frame_y, det.w, det.h),
-            stages_passed: det.stages_passed,
-        })
+            frame_w,
+            frame_h,
+            scale_q16,
+            step_q16: SCAN_SCALE_STEP_Q16.max(Q16_ONE + 1),
+            max_scale_q16: SCAN_MAX_SCALE_Q16,
+            pixel_step: SCAN_PIXEL_STEP.max(1),
+            win_w: 0,
+            win_h: 0,
+            max_x: 0,
+            max_y: 0,
+            wx: 0,
+            wy: 0,
+            finished: false,
+            best: None,
+        };
+        if !scan.load_current_scale() {
+            let CentroidScan { scratch, .. } = scan;
+            return Err(scratch);
+        }
+        Ok(scan)
     }
 }
 
@@ -1471,5 +1720,65 @@ mod tests {
         let (fx, fy, fw, fh) = det.frame_rect;
         assert!(u32::from(fx) + u32::from(fw) <= 64);
         assert!(u32::from(fy) + u32::from(fh) <= 64);
+    }
+
+    #[test]
+    fn centroid_scan_slices_match_one_shot() {
+        let frame = synth_edge_frame();
+        let (_d, stages, stumps) = tiny_edge_cascade();
+        let tiny = leak_tiny_cascade(stages, stumps);
+        let mut scratch = alloc::boxed::Box::new(CascadeScratch::new());
+        let expected = tiny
+            .scan_around_centroid(&frame, 64, 64, (0.0, 0.0), 32, &mut scratch)
+            .expect("tiny cascade fires on synthetic edge");
+
+        let mut scan = tiny
+            .scan_around_centroid_begin(&frame, 64, 64, (0.0, 0.0), 32, &mut scratch)
+            .ok()
+            .expect("valid ROI starts scan");
+        let mut slices = 0u32;
+        let det = loop {
+            slices += 1;
+            match scan.step(1) {
+                ScanStep::Pending { evaluated } => assert_eq!(evaluated, 1),
+                ScanStep::Done(det) => break det,
+            }
+        };
+        assert!(slices > 1, "scan must span multiple slices");
+        assert_eq!(det, Some(expected));
+
+        let (returned_scratch, best) = scan.into_parts();
+        assert_eq!(best, Some(expected));
+        let again = tiny
+            .scan_around_centroid(&frame, 64, 64, (0.0, 0.0), 32, returned_scratch)
+            .expect("scratch reusable after into_parts");
+        assert_eq!(again, expected);
+    }
+
+    #[test]
+    fn centroid_scan_begin_returns_scratch_on_invalid_frame() {
+        let frame = [0u8; 8];
+        let mut scratch = alloc::boxed::Box::new(CascadeScratch::new());
+        match crate::FRONTAL_FACE.scan_around_centroid_begin(
+            &frame,
+            64,
+            64,
+            (0.0, 0.0),
+            32,
+            &mut scratch,
+        ) {
+            Ok(_) => panic!("truncated frame must not start a scan"),
+            Err(returned) => {
+                let good = synth_edge_frame();
+                let _ = crate::FRONTAL_FACE.scan_around_centroid(
+                    &good,
+                    64,
+                    64,
+                    (0.0, 0.0),
+                    32,
+                    returned,
+                );
+            }
+        }
     }
 }
