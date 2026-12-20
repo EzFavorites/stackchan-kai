@@ -261,10 +261,20 @@ pub const MALLOC_CAP_INTERNAL: u32 = 1 << 11;
 mod baremetal_abi {
     use core::{ffi::c_void, ptr};
 
+    // `sr_malloc_psram` is provided by the firmware binary: esp-alloc has no
+    // PSRAM malloc symbol, so the application registers one backed by its
+    // External heap region (same 4-byte size header as `malloc`).
+    //
+    // Every ESP-SR allocation — big and small, any caps tag — is served from
+    // that PSRAM pool. The 72 KiB internal heap is maxed out by the linker
+    // (dram2 has ~16 bytes spare at HEAP_SIZE=72*1024) and must be preserved
+    // for esp-radio task stacks, which `Task::new` allocates via
+    // `InternalMemory` at Wi-Fi start. Letting even the small ESP-SR structs
+    // land internal left Wi-Fi start racing WakeNet init for the last few KiB
+    // (`Failed to allocate stack` from esp-rtos `task/mod.rs`).
     unsafe extern "C" {
-        fn malloc(size: usize) -> *mut c_void;
-        fn calloc(count: usize, size: usize) -> *mut c_void;
         fn free(ptr: *mut c_void);
+        fn sr_malloc_psram(size: usize) -> *mut c_void;
     }
 
     const MIN_ALIGN: usize = 16;
@@ -303,7 +313,38 @@ mod baremetal_abi {
         None
     }
 
-    unsafe fn aligned_allocate(alignment: usize, size: usize, zeroed: bool) -> *mut c_void {
+    /// Single allocation decision point for every `heap_caps_*` entry.
+    ///
+    /// Runtime measurement showed `WakeNet::new` requests ~300 KB; every
+    /// allocation is now routed to `sr_malloc_psram` (firmware's External
+    /// heap), including small structs and `MALLOC_CAP_INTERNAL`-tagged DSP
+    /// scratch. WakeNet runs CPU-only with the cache enabled, so PSRAM is
+    /// safe, and keeping ESP-SR completely out of the 72 KiB internal pool
+    /// leaves it for esp-radio's task stacks.
+    unsafe fn allocate(size: usize, _caps: u32) -> *mut c_void {
+        unsafe { sr_malloc_psram(size) }
+    }
+
+    unsafe fn allocate_zeroed(count: usize, size: usize, _caps: u32) -> *mut c_void {
+        let Ok(count) = u32::try_from(count) else {
+            return ptr::null_mut();
+        };
+        let Some(total) = (count as usize).checked_mul(size) else {
+            return ptr::null_mut();
+        };
+        let p = unsafe { sr_malloc_psram(total) } as *mut u8;
+        if !p.is_null() {
+            unsafe { core::ptr::write_bytes(p, 0, total) };
+        }
+        p.cast()
+    }
+
+    unsafe fn aligned_allocate(
+        alignment: usize,
+        size: usize,
+        zeroed: bool,
+        caps: u32,
+    ) -> *mut c_void {
         let alignment = alignment.max(MIN_ALIGN).next_power_of_two();
         let Some(total) = size.checked_add(alignment - 1) else {
             return ptr::null_mut();
@@ -311,10 +352,10 @@ mod baremetal_abi {
 
         let base = if zeroed {
             // SAFETY: forwarded to the application-provided C allocator.
-            unsafe { calloc(1, total) }
+            unsafe { allocate_zeroed(1, total, caps) }
         } else {
             // SAFETY: forwarded to the application-provided C allocator.
-            unsafe { malloc(total) }
+            unsafe { allocate(total, caps) }
         } as *mut u8;
         if base.is_null() {
             return ptr::null_mut();
@@ -329,32 +370,32 @@ mod baremetal_abi {
     }
 
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn heap_caps_malloc(size: usize, _caps: u32) -> *mut c_void {
-        // SAFETY: the official implementation may release this through either
-        // heap_caps_free or ordinary free, so preserve the original pointer.
-        unsafe { malloc(size) }
+    pub unsafe extern "C" fn heap_caps_malloc(size: usize, caps: u32) -> *mut c_void {
+        // SAFETY: exported C allocation function; caller owns the result.
+        unsafe { allocate(size, caps) }
     }
 
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn heap_caps_calloc(
         count: usize,
         size: usize,
-        _caps: u32,
+        caps: u32,
     ) -> *mut c_void {
         if count.checked_mul(size).is_none() {
             return ptr::null_mut();
         }
-        unsafe { calloc(count, size) }
+        // SAFETY: exported C allocation function; caller owns the result.
+        unsafe { allocate_zeroed(count, size, caps) }
     }
 
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn heap_caps_aligned_alloc(
         alignment: usize,
         size: usize,
-        _caps: u32,
+        caps: u32,
     ) -> *mut c_void {
         // SAFETY: exported C allocation function; caller owns the result.
-        unsafe { aligned_allocate(alignment, size, false) }
+        unsafe { aligned_allocate(alignment, size, false, caps) }
     }
 
     #[unsafe(no_mangle)]
@@ -362,13 +403,13 @@ mod baremetal_abi {
         alignment: usize,
         count: usize,
         size: usize,
-        _caps: u32,
+        caps: u32,
     ) -> *mut c_void {
         let Some(bytes) = count.checked_mul(size) else {
             return ptr::null_mut();
         };
         // SAFETY: exported C allocation function; caller owns the result.
-        unsafe { aligned_allocate(alignment, bytes, true) }
+        unsafe { aligned_allocate(alignment, bytes, true, caps) }
     }
 
     #[unsafe(no_mangle)]

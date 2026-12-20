@@ -25,8 +25,6 @@
 //! that panics on failure is AXP2101 init, and only because no
 //! forward progress is possible without the LDOs.
 
-use embassy_embedded_hal::shared_bus::asynch::i2c::I2cDevice;
-use embassy_sync::{blocking_mutex::raw::NoopRawMutex, mutex::Mutex};
 use embassy_time::{Delay, Duration, Timer, with_timeout};
 use esp_hal::{
     i2c::master::{Config as I2cConfig, I2c},
@@ -46,21 +44,12 @@ use crate::head;
 /// it as an argument.
 pub type HeadDriverImpl = head::ScsHead<Uart<'static, esp_hal::Async>>;
 
-/// Internal I²C0 bus wrapped in an async [`Mutex`].
+/// Internal I²C0 bus shared by every sensor task via a fair ticket lock.
 ///
 /// Consumers never name this directly; they hold [`SharedI2c`] handles
-/// instead. The `NoopRawMutex` is correct here because the esp-rtos
-/// executor on this chip is single-threaded — cross-core / cross-
-/// executor safety is not meaningful.
-pub type SharedI2cBus = Mutex<NoopRawMutex, I2c<'static, esp_hal::Async>>;
-
-/// Cloneable handle onto [`SharedI2cBus`].
-///
-/// Every I²C consumer (touch task, future RTC / IMU tasks) receives
-/// its own `SharedI2c` and uses it exactly like a directly-owned bus:
-/// the [`I2cDevice`] wrapper transparently locks the mutex around
-/// each transaction.
-pub type SharedI2c = I2cDevice<'static, NoopRawMutex, I2c<'static, esp_hal::Async>>;
+/// instead. See [`crate::shared_i2c`] for why the FIFO lock replaces a
+/// plain `embassy_sync::Mutex`.
+pub use crate::shared_i2c::{SharedI2c, SharedI2cBus};
 
 /// Values [`bringup`] hands back to the caller.
 ///
@@ -196,8 +185,8 @@ pub async fn bringup(
     // `StaticCell::init` is defensively caught by the runtime.
     #[allow(clippy::items_after_statements)]
     static I2C_BUS: StaticCell<SharedI2cBus> = StaticCell::new();
-    let i2c_bus: &'static SharedI2cBus = I2C_BUS.init(Mutex::new(i2c));
-    let shared_i2c = I2cDevice::new(i2c_bus);
+    let i2c_bus: &'static SharedI2cBus = I2C_BUS.init(SharedI2cBus::new(i2c));
+    let shared_i2c = SharedI2c::new(i2c_bus);
     defmt::debug!("I2C0 shared-bus wrapper ready (post-boot consumers may now attach)");
 
     // External UART1 for the SCServo bus.

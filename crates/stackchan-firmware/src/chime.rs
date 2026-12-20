@@ -25,12 +25,11 @@
 //! mid-day clock correction (DST shift, late SNTP sync, manual nudge)
 //! corrects on the very next iteration.
 
-use embassy_embedded_hal::shared_bus::asynch::i2c::I2cDevice;
 use embassy_time::{Duration, Timer};
 use stackchan_core::RemoteCommand;
 use stackchan_core::voice::{Locale, PhraseId, Priority};
 
-use crate::board::SharedI2cBus;
+use crate::board::{SharedI2c, SharedI2cBus};
 use crate::net::http::enqueue_remote_command;
 
 /// Acceptance window around the top-of-hour. Sleep math + RTC read
@@ -64,7 +63,7 @@ pub async fn chime_task(i2c_bus: &'static SharedI2cBus, enabled: bool, locale: L
         TOP_OF_HOUR_WINDOW_SECS
     );
 
-    let mut bus = I2cDevice::new(i2c_bus);
+    let mut bus = SharedI2c::new(i2c_bus);
     loop {
         let dt = match crate::wallclock::read_datetime(&mut bus).await {
             Some(dt) if dt.year >= MIN_TRUSTED_YEAR => dt,

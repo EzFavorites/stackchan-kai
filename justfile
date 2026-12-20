@@ -22,7 +22,7 @@ _flash_layout := "--partition-table crates/stackchan-firmware/partitions.csv --e
 # Default port for CoreS3 USB-Serial-JTAG.
 # Linux enumerates as /dev/ttyACM*, macOS as /dev/cu.usbmodem*.
 # Override by prefixing `just PORT=/dev/cu.usbmodem2101 …`.
-PORT := if os() == "macos" { "/dev/cu.usbmodem2101" } else { "/dev/ttyACM1" }
+PORT := if os() == "macos" { "/dev/cu.usbmodem1401" } else { "/dev/ttyACM1" }
 
 # On Linux the `dialout` group gate requires `sg dialout -c '…'`; macOS
 # grants serial access directly, so the wrapper is a no-op passthrough.

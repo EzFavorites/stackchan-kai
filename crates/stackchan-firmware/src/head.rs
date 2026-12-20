@@ -53,6 +53,13 @@ pub const YAW_SERVO_ID: u8 = 1;
 /// `SCServo` ID wired to the tilt (pitch) servo.
 pub const PITCH_SERVO_ID: u8 = 2;
 
+/// Per-read poll window for the RX resync drain (`Scservo::read_raw`).
+/// The half-duplex bus carries at most a handful of 6–8 byte packets
+/// per exchange; 300 µs is far longer than the ~60 µs wire time of one
+/// 6-byte status frame and short enough that the drain is effectively
+/// free at the 1 Hz position poll and only-on-change `set_pose` rate.
+const RX_FLUSH_TIMEOUT_US: u64 = 300;
+
 /// Pan direction sign: +1.0 if the servo turns the head right for
 /// positive step counts; -1.0 if it's wired inverted.
 const PAN_DIRECTION: f32 = 1.0;
@@ -321,6 +328,30 @@ impl<W: Write> ScsHead<W> {
 }
 
 impl<U: Read + Write> ScsHead<U> {
+    /// Discard any bytes already queued on the UART RX path.
+    ///
+    /// The `SCServo` bus is strictly request/response: outside an
+    /// in-flight transaction the only traffic is a write-ack or a
+    /// read-response for a request we already abandoned (timeout or
+    /// cancelled future). Those leftovers shift every later
+    /// `read_exact` by 6+ bytes and make every subsequent
+    /// `read_pose` fail `MalformedResponse` permanently. Draining
+    /// before each new exchange makes the driver self-healing.
+    async fn flush_rx(&mut self) {
+        let mut scratch = [0u8; 32];
+        loop {
+            match with_timeout(
+                Duration::from_micros(RX_FLUSH_TIMEOUT_US),
+                self.bus.read_raw(&mut scratch),
+            )
+            .await
+            {
+                Ok(Ok(0) | Err(_)) | Err(_) => break,
+                Ok(Ok(_)) => {}
+            }
+        }
+    }
+
     /// Enable or disable holding torque on both servos. Used by the
     /// firmware's auto-torque-release idle saver: a quiet desk-toy can
     /// release torque to drop the motors' standing draw, and re-enable
@@ -347,6 +378,9 @@ impl<U: Read + Write> ScsHead<U> {
     /// caller typically logs + continues rather than treating this as
     /// fatal.
     pub async fn read_pose(&mut self) -> Result<Pose, scservo::Error<U::Error>> {
+        // Start from a known-aligned RX stream: a previous timed-out
+        // read or late write-ack may still be sitting in the UART FIFO.
+        self.flush_rx().await;
         let pan_pos = self.bus.read_position(YAW_SERVO_ID).await?;
         let tilt_pos = self.bus.read_position(PITCH_SERVO_ID).await?;
         let pan_deg = Self::deg_for(pan_pos, self.pan_trim_deg, PAN_DIRECTION);
@@ -359,6 +393,9 @@ impl<U: Read + Write> HeadDriver for ScsHead<U> {
     type Error = scservo::Error<U::Error>;
 
     async fn set_pose(&mut self, pose: Pose, _now: Instant) -> Result<(), Self::Error> {
+        // Drop any stale status frames left by a previous timed-out
+        // drain before issuing fresh writes.
+        self.flush_rx().await;
         let pan_pos = Self::position_for(pose.pan_deg, self.pan_trim_deg, PAN_DIRECTION);
         let tilt_pos = Self::position_for(pose.tilt_deg, self.tilt_trim_deg, TILT_DIRECTION);
         self.bus

@@ -80,15 +80,15 @@ impl Channel {
 //
 // `min_per_window` values are derived from each producer's nominal
 // cadence × WATCHDOG_PERIOD_MS, halved to absorb jitter:
-//   audio  RMS @ ~33 ms  → ~151 nominal → min 75
+//   audio  beat per DMA pop (~4 KiB ≈ 128 ms) → ~39 nominal → min 20
 //   imu    @ 10 ms       → 500 nominal  → min 300
 //   ambient @ 500 ms     → 10 nominal   → min 5
 //   power  @ 1000 ms     → 5 nominal    → min 3
 //   head   @ 20 ms       → 250 nominal  → min 150
 
-/// Audio RX-RMS loop. Beats once per published `AudioRms` sample
-/// (~one per 33 ms window).
-pub static AUDIO: Channel = Channel::new("audio", 75);
+/// Audio RX-RMS loop. Beats once per DMA pop (a full descriptor is
+/// ~4 KiB ≈ 128 ms of audio, so ~8 beats/s → ~40 per 5 s window).
+pub static AUDIO: Channel = Channel::new("audio", 20);
 /// BMI270 IMU polling loop. Beats once per 10 ms iteration.
 pub static IMU: Channel = Channel::new("imu", 300);
 /// LTR-553 ambient-light polling loop. Beats once per 500 ms iteration.

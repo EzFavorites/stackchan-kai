@@ -297,6 +297,24 @@ impl<W: Write> Scservo<W> {
 }
 
 impl<U: Read + Write> Scservo<U> {
+    /// Read whatever bytes are currently queued in the UART RX path,
+    /// up to `buf.len()`, without transmitting a new request.
+    ///
+    /// Callers use this to resynchronise the bus after a cancelled or
+    /// malformed transaction: wrap each call in a short timeout and
+    /// loop until it expires so stale status/response bytes are
+    /// discarded before the next request/response exchange.
+    ///
+    /// **No internal timeout** — an empty RX queue leaves the future
+    /// pending until the caller's timeout (if any) fires.
+    ///
+    /// # Errors
+    /// - [`Error::Uart`] on transport failure.
+    pub async fn read_raw(&mut self, buf: &mut [u8]) -> Result<usize, Error<U::Error>> {
+        let n = self.uart.read(buf).await?;
+        Ok(n)
+    }
+
     /// Drain a 6-byte status response packet that a servo emits after
     /// a successful write. Feetech servos send one of these after every
     /// [`Scservo::write_position`] / [`Scservo::write_memory`] by

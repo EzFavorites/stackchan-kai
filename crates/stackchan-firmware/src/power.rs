@@ -21,7 +21,7 @@
 
 use axp2101::Axp2101;
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
-use embassy_time::{Duration, Ticker};
+use embassy_time::{Duration, Timer};
 use embedded_hal_async::i2c::I2c as AsyncI2c;
 
 /// Snapshot of the AXP2101 power state, published once per poll tick.
@@ -60,14 +60,13 @@ pub async fn run_power_loop<I: AsyncI2c>(bus: I) -> ! {
         POLL_PERIOD_MS,
     );
 
-    let mut ticker = Ticker::every(Duration::from_millis(POLL_PERIOD_MS));
     // Track last-published so the diagnostic log emits only on change
     // (otherwise this would log every poll tick).
     let mut last_published: Option<PowerStatus> = None;
     loop {
         crate::watchdog::POWER.beat();
         let Some(status) = read_status(&mut pmic).await else {
-            ticker.next().await;
+            Timer::after(Duration::from_millis(POLL_PERIOD_MS)).await;
             continue;
         };
 
@@ -82,7 +81,7 @@ pub async fn run_power_loop<I: AsyncI2c>(bus: I) -> ! {
             last_published = Some(status);
         }
 
-        ticker.next().await;
+        Timer::after(Duration::from_millis(POLL_PERIOD_MS)).await;
     }
 }
 

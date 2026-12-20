@@ -58,6 +58,8 @@
               the camera and render tasks; see module docs"
 )]
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
 use embassy_time::{Duration, Instant, Timer};
 use esp_hal::{
@@ -116,6 +118,20 @@ pub const PIXEL_CLOCK_HZ: u32 = 20_000_000;
 /// signalled last, matching the user's intent.
 pub static CAMERA_MODE_SIGNAL: Signal<CriticalSectionRawMutex, bool> = Signal::new();
 
+/// Mirror of the render task's LCD mode: `true` while the operator has
+/// the camera preview on screen.
+///
+/// The camera task only snapshots the completed DMA frame into the
+/// scratch slot and publishes [`CAMERA_FRAME_SIGNAL`] while this is
+/// set. In avatar mode (the steady state) the 153 KiB PSRAM→PSRAM copy
+/// is skipped entirely: tracker and cascade already read the completed
+/// DMA buffer directly before the next `receive` reuses it, and the
+/// render task ignores camera frames. Measured on-device (2026-12-20)
+/// the copy alone cost 33–38 ms per frame (~40 % of core 1) and its
+/// PSRAM bandwidth contention stretched core-0 LCD blits from ~51 ms to
+/// ~71 ms. Render stores this each tick before blitting.
+pub static PREVIEW_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 /// Capture-still trigger.
 ///
 /// Three producers: a tap in camera-mode (render task), HTTP `POST
@@ -144,21 +160,18 @@ pub static CAMERA_CAPTURE_REQUEST: Signal<CriticalSectionRawMutex, ()> = Signal:
 /// preserving the last-known state across frames.
 pub static LISTENING_HINT_SIGNAL: Signal<CriticalSectionRawMutex, bool> = Signal::new();
 
-/// Most-recently completed camera frame as a static slice.
+/// Most-recently completed camera frame snapshot as a static slice.
 ///
-/// The camera task copies each just-filled DMA buffer into one of two
+/// While the LCD is in camera preview mode ([`PREVIEW_ACTIVE`]) the
+/// camera task copies each just-filled DMA buffer into one of two
 /// scratch slots (alternating per ping-pong index) and publishes the
 /// resulting `&'static [u8]` here. The render task drains this every
-/// tick; while in camera mode it blits the latest received slice
-/// directly to the LCD. `try_take` is non-blocking and "no fresh
-/// frame" is the common case at 30 FPS render / 30 FPS capture parity
-/// — the mode integration falls back to the previously-cached pointer.
+/// tick and blits the latest received slice directly to the LCD. In
+/// avatar mode no copy happens and this signal stays idle.
 ///
 /// Slices are `153_600` bytes each (QVGA RGB565). The scratch slots are
-/// PSRAM-backed; the copy from DMA buffer to scratch costs ~2 ms per
-/// frame at PSRAM bandwidth, in exchange for race-free cross-task
-/// reads (the DMA peripheral never writes into a slot the render
-/// task is reading).
+/// PSRAM-backed; the copy takes ~33–38 ms, which is why it only runs
+/// while the preview is actually displayed.
 pub static CAMERA_FRAME_SIGNAL: Signal<CriticalSectionRawMutex, &'static [u8]> = Signal::new();
 
 /// Latest tracker observation, camera task → engine.
@@ -333,9 +346,15 @@ pub async fn run_camera_task(p: CameraPeripherals) -> ! {
     // descriptors live in internal SRAM via `StaticCell` so the GDMA
     // engine can chase them at full speed (PSRAM access is too slow
     // for the descriptor walk).
-    let Ok((buf_a, buf_b)) = alloc_ping_pong() else {
-        defmt::error!("camera: PSRAM allocation for DMA ping-pong buffers failed; camera disabled");
-        park_forever().await;
+    let (buf_a, buf_b) = match alloc_ping_pong() {
+        Ok(bufs) => bufs,
+        Err(e) => {
+            defmt::error!(
+                "camera: PSRAM allocation for DMA ping-pong buffers failed ({:?}); camera disabled",
+                defmt::Debug2Format(&e),
+            );
+            park_forever().await;
+        }
     };
     // Two scratch slots for cross-task hand-off. The camera task copies
     // each just-filled DMA buffer here (alternating slot per ping-pong
@@ -371,23 +390,13 @@ pub async fn run_camera_task(p: CameraPeripherals) -> ! {
 
     /// Run the cascade only every Nth frame.
     ///
-    /// On-device profiling on CoreS3 puts a single ROI scan at
-    /// ~80–100 ms after the `tracker::cascade::SCAN_*` tunings
-    /// landed. The cascade scan is synchronous in the cooperative
-    /// embassy scheduler — for the duration of a scan, no other
-    /// task runs. With `N = 4` (one scan per ~132 ms) the scheduler
-    /// was visibly starving the I²C polling tasks (touch, body
-    /// touch, LED ring, audio DMA) because their embassy timers
-    /// kept firing while their wakeups were delayed past the scan
-    /// window, producing spurious `with_timeout` failures.
-    ///
-    /// `N = 8` (one scan per ~264 ms) drops the cascade duty cycle
-    /// to ~30 % and gives the rest of the executor ~180 ms of
-    /// uninterrupted runway between scans — enough headroom for
-    /// every other peripheral poll under default cadences. The
-    /// trade is engagement lock latency: 3 cascade hits × 8 frames
-    /// × 33 ms ≈ 800 ms instead of 400 ms. Acceptable.
-    const CASCADE_PERIOD: u8 = 8;
+    /// The cascade scan is synchronous in the cooperative embassy
+    /// scheduler — for the duration of a scan, no other task runs.
+    /// On-device timing (2026-12-20) puts one ROI scan at ~243-258 ms
+    /// (the earlier ~80-100 ms estimate was ~2.5× low). With `N = 16`
+    /// the duty cycle is ~14 % at the measured ~8.7 fps capture rate;
+    /// the trade is engagement lock latency (3 hits × 16 frames).
+    const CASCADE_PERIOD: u8 = 16;
 
     // Tracker: block-grid motion analysis on each captured frame.
     // Algorithm tuning (P-gain, block thresholds, dead zones, ...)
@@ -419,6 +428,12 @@ pub async fn run_camera_task(p: CameraPeripherals) -> ! {
     // publishes would otherwise read `None` and silently drop the
     // hint to `false` mid-listening-session.
     let mut is_listening: bool = false;
+    let mut perf_tracker_us: u64 = 0;
+    let mut perf_copy_us: u64 = 0;
+    let mut perf_cascade_us: u64 = 0;
+    let mut perf_cascade_n: u32 = 0;
+    let mut perf_frames: u32 = 0;
+    let mut perf_frame_t0 = Instant::now();
 
     loop {
         // Pick the buffer to fill on this iteration; the OTHER one
@@ -480,24 +495,38 @@ pub async fn run_camera_task(p: CameraPeripherals) -> ! {
                 defmt::Debug2Format(&e),
             );
         } else {
-            // Copy the DMA buffer into the matching scratch slot and
-            // publish a `&'static [u8]` view to the render task.
-            //
-            // SAFETY: `scratch_ptrs[active_idx]` is a leaked-PSRAM
-            // pointer valid for `scratch_len` bytes for the lifetime
-            // of the binary. The ping-pong invariant ensures the
-            // render task only reads the slot whose `active_idx` was
-            // most recently signalled — the slot the camera task is
-            // currently writing has not yet been signalled, so no
-            // reader has a live `&[u8]` into it.
-            let dst_ptr = scratch_ptrs[active_idx];
-            let src = completed_buf.as_slice();
-            let copy_len = src.len().min(scratch_len);
-            unsafe {
-                core::ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, copy_len);
+            // Tracker / cascade / capture all read the completed DMA
+            // buffer directly. It stays untouched until the next
+            // iteration's `receive` targets the *other* ping-pong
+            // slot, so the synchronous work below is race-free and
+            // saves the previous 153 KiB PSRAM→PSRAM copy (~34 ms).
+            let view: &[u8] = completed_buf.as_slice();
+
+            // Only snapshot for the render preview when the LCD is
+            // actually showing camera frames; the render task ignores
+            // camera frames in avatar mode. The copied slice is
+            // published as `&'static [u8]` from the leaked scratch
+            // slot; the render task only reads the most recently
+            // signalled slot and never the DMA buffer currently being
+            // refilled.
+            if PREVIEW_ACTIVE.load(Ordering::Relaxed) {
+                let dst_ptr = scratch_ptrs[active_idx];
+                let copy_len = view.len().min(scratch_len);
+                let pcopy0 = Instant::now();
+                // SAFETY: `dst_ptr` is a leaked-PSRAM scratch slot valid
+                // for `scratch_len` bytes for the whole program. The
+                // render task may still hold the previously-signalled
+                // slice in the *other* slot; this slot is only
+                // signalled after the copy completes.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(view.as_ptr(), dst_ptr, copy_len);
+                }
+                perf_copy_us += pcopy0.elapsed().as_micros();
+                // SAFETY: leaked PSRAM memory, valid for `'static`.
+                let published: &'static [u8] =
+                    unsafe { core::slice::from_raw_parts(dst_ptr, copy_len) };
+                CAMERA_FRAME_SIGNAL.signal(published);
             }
-            let view: &'static [u8] = unsafe { core::slice::from_raw_parts(dst_ptr, copy_len) };
-            CAMERA_FRAME_SIGNAL.signal(view);
 
             // Run the block-grid tracker on this frame and publish
             // the observation. `dt_ms` is the wall-clock interval
@@ -507,7 +536,9 @@ pub async fn run_camera_task(p: CameraPeripherals) -> ! {
             let dt_ms =
                 u32::try_from(now.duration_since(last_step_at).as_millis()).unwrap_or(u32::MAX);
             last_step_at = now;
+            let pt0 = Instant::now();
             let outcome = tracker.step(view, dt_ms);
+            perf_tracker_us += pt0.elapsed().as_micros();
 
             // Face cascade gating. Three layers:
             //
@@ -544,6 +575,7 @@ pub async fn run_camera_task(p: CameraPeripherals) -> ! {
                 .or_else(|| listening.then_some((0.0, 0.0)));
             match (scan_centroid, scoring_frame) {
                 (Some(centroid), true) => {
+                    let pc0 = Instant::now();
                     #[allow(
                         clippy::cast_possible_truncation,
                         reason = "FRAME_WIDTH=320, FRAME_HEIGHT=240; both fit u16 trivially"
@@ -556,6 +588,8 @@ pub async fn run_camera_task(p: CameraPeripherals) -> ! {
                         CASCADE_ROI_DIM,
                         cascade_scratch,
                     );
+                    perf_cascade_us += pc0.elapsed().as_micros();
+                    perf_cascade_n += 1;
                     last_face = det;
                 }
                 (Some(_), false) => {
@@ -594,6 +628,25 @@ pub async fn run_camera_task(p: CameraPeripherals) -> ! {
                 face_centroid,
             });
 
+            perf_frames += 1;
+            if perf_frames >= 32 {
+                defmt::info!(
+                    "camera: perf frames={=u32} frame_ms={=u64} copy_us_avg={=u64} tracker_us_avg={=u64} cascade_n={=u32} cascade_us_avg={=u64}",
+                    perf_frames,
+                    perf_frame_t0.elapsed().as_millis() / u64::from(perf_frames),
+                    perf_copy_us / u64::from(perf_frames),
+                    perf_tracker_us / u64::from(perf_frames),
+                    perf_cascade_n,
+                    if perf_cascade_n == 0 { 0 } else { perf_cascade_us / u64::from(perf_cascade_n) },
+                );
+                perf_frames = 0;
+                perf_tracker_us = 0;
+                perf_copy_us = 0;
+                perf_cascade_us = 0;
+                perf_cascade_n = 0;
+                perf_frame_t0 = Instant::now();
+            }
+
             // Honour any pending capture request — log frame stats +
             // a 32×24 RGB565 thumbnail strip over RTT, then persist
             // the raw frame to `/sd/CAPTURE.565`. The SD write blocks
@@ -617,15 +670,65 @@ pub async fn run_camera_task(p: CameraPeripherals) -> ! {
     }
 }
 
+/// Alignment required for the PSRAM-backed DMA receive buffers.
+///
+/// esp-hal requires PSRAM IN-transfer buffers to be aligned to the
+/// external burst size (16 bytes with `ExternalBurstConfig::Size16`,
+/// the default) and the length to be a multiple of it. We over-align
+/// to 64 bytes so any future burst-size bump stays valid; `FRAME_BYTES`
+/// (153 600 = 2400 × 64) satisfies the size requirement.
+///
+/// This must be requested explicitly: `Vec<u8>` has alignment 1, and
+/// once ESP-SR has carved its `WakeNet` allocations out of the PSRAM
+/// heap the next `Vec` lands on a non-16-byte boundary, making
+/// `DmaRxBuf::new` fail with `InvalidAlignment(Address)`.
+const DMA_BUF_ALIGN: usize = 64;
+
+/// Compile-time proof that one frame buffer satisfies the PSRAM DMA
+/// size-alignment requirement (`FRAME_BYTES % DMA_BUF_ALIGN == 0`).
+const _: () = assert!(FRAME_BYTES.is_multiple_of(DMA_BUF_ALIGN));
+
+/// Allocation layout for one DMA frame buffer: [`FRAME_BYTES`] bytes at
+/// [`DMA_BUF_ALIGN`] alignment. Infallible — the const assert above
+/// validates the size/alignment pair at compile time.
+#[allow(
+    clippy::panic,
+    reason = "const-evaluated layout of compile-time constants; \
+              the const assert above proves it cannot panic"
+)]
+const DMA_BUF_LAYOUT: core::alloc::Layout =
+    match core::alloc::Layout::from_size_align(FRAME_BYTES, DMA_BUF_ALIGN) {
+        Ok(layout) => layout,
+        Err(_) => panic!("FRAME_BYTES / DMA_BUF_ALIGN must form a valid layout"),
+    };
+
+/// Allocate one zeroed, [`DMA_BUF_ALIGN`]-aligned PSRAM frame buffer.
+///
+/// Leaks the allocation (`'static`) so it can be handed to `DmaRxBuf`.
+/// Panics via the global alloc error hook if PSRAM is genuinely exhausted.
+fn alloc_dma_frame_buf() -> &'static mut [u8] {
+    let layout = DMA_BUF_LAYOUT;
+    // SAFETY: layout has non-zero size; alloc_zeroed returns null on OOM,
+    // which handle_alloc_error turns into the standard allocation panic.
+    let ptr = unsafe { alloc::alloc::alloc_zeroed(layout) };
+    if ptr.is_null() {
+        alloc::alloc::handle_alloc_error(layout);
+    }
+    // SAFETY: ptr points at FRAME_BYTES valid, zeroed bytes with
+    // 'static lifetime (never deallocated), and is uniquely owned.
+    unsafe { core::slice::from_raw_parts_mut(ptr, FRAME_BYTES) }
+}
+
 /// Allocate the two ping-pong DMA buffers + their descriptor tables.
 ///
-/// Buffers go in PSRAM via `Box::leak` (300 KiB total — fits comfortably
-/// alongside the 150 KiB avatar framebuffer in 8 MiB PSRAM).
-/// Descriptors live in `StaticCell`-backed arrays in internal SRAM so
-/// the GDMA engine can walk them without paying PSRAM read latency on
-/// every chunk.
-fn alloc_ping_pong() -> Result<(DmaRxBuf, DmaRxBuf), ()> {
-    use alloc::vec;
+/// Buffers go in PSRAM via the global allocator (300 KiB total — fits
+/// comfortably alongside the 150 KiB avatar framebuffer in 8 MiB
+/// PSRAM), with explicit [`DMA_BUF_ALIGN`] alignment so the GDMA
+/// engine accepts them regardless of what else has already allocated
+/// from the PSRAM heap. Descriptors live in `StaticCell`-backed arrays
+/// in internal SRAM so the GDMA engine can walk them without paying
+/// PSRAM read latency on every chunk.
+fn alloc_ping_pong() -> Result<(DmaRxBuf, DmaRxBuf), esp_hal::dma::DmaBufError> {
     use esp_hal::dma::DmaDescriptor;
     use static_cell::StaticCell;
 
@@ -635,13 +738,11 @@ fn alloc_ping_pong() -> Result<(DmaRxBuf, DmaRxBuf), ()> {
     let descs_a = DESCS_A.init([DmaDescriptor::EMPTY; DESCRIPTORS_PER_BUFFER]);
     let descs_b = DESCS_B.init([DmaDescriptor::EMPTY; DESCRIPTORS_PER_BUFFER]);
 
-    let buf_a_vec: alloc::vec::Vec<u8> = vec![0u8; FRAME_BYTES];
-    let buf_second_vec: alloc::vec::Vec<u8> = vec![0u8; FRAME_BYTES];
-    let pingpong_a: &'static mut [u8] = alloc::boxed::Box::leak(buf_a_vec.into_boxed_slice());
-    let pingpong_b: &'static mut [u8] = alloc::boxed::Box::leak(buf_second_vec.into_boxed_slice());
+    let pingpong_a = alloc_dma_frame_buf();
+    let pingpong_b = alloc_dma_frame_buf();
 
-    let buf_a = DmaRxBuf::new(descs_a, pingpong_a).map_err(|_| ())?;
-    let buf_b = DmaRxBuf::new(descs_b, pingpong_b).map_err(|_| ())?;
+    let buf_a = DmaRxBuf::new(descs_a, pingpong_a)?;
+    let buf_b = DmaRxBuf::new(descs_b, pingpong_b)?;
     Ok((buf_a, buf_b))
 }
 

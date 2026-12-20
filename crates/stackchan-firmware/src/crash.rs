@@ -1,23 +1,27 @@
 //! Persistent crash latch in RTC fast RAM + boot-time SD save.
 //!
-//! The default `#[panic_handler]` for a `no_std` firmware is "log
-//! over defmt and `loop {}`" — which strands the device with no
-//! record once it's plugged into a wall and the defmt console isn't
-//! attached. This module captures the panic message + location into
-//! RTC fast RAM (preserved across software resets, watchdog
-//! timeouts, and the bootloader handoff via
-//! `#[esp_hal::ram(unstable(rtc_fast, persistent))]`), reboots the
-//! chip, and on the *next* boot copies the latch contents into
-//! `/sd/CRASH.LOG` so the operator can fetch them via `GET /crash`
-//! or the dashboard.
+//! This module captures the panic message + location into RTC fast RAM
+//! (preserved across resets, watchdog timeouts, and the bootloader handoff
+//! via `#[esp_hal::ram(unstable(rtc_fast, persistent))]`), so a post-mortem
+//! survives even if the device is later reset or reflashed. On the *next*
+//! boot, `main` copies the latch contents into `/sd/CRASH.LOG` so the
+//! operator can fetch them via `GET /crash` or the dashboard.
+//!
+//! The panic handler currently **halts in place** rather than auto-resetting:
+//! a deterministic boot-time panic would otherwise reboot-loop and flood
+//! the console. The latch is written before the halt, so the next manual
+//! reset / reflash still delivers the snapshot. To restore unattended
+//! auto-recovery, switch the terminator in `main.rs::panic` back to
+//! `esp_hal::system::software_reset()`.
 //!
 //! ## Lifecycle
 //!
 //! 1. Panic handler calls [`record_panic`], which serialises
 //!    [`PanicInfo`] into [`CRASH_LATCH`] (the persistent RAM buffer)
 //!    via [`stackchan_net::crash_latch::encode`].
-//! 2. Panic handler calls `esp_hal::system::software_reset()`. The
-//!    chip restarts; RTC fast RAM is preserved across the reset.
+//! 2. Panic handler halts in place (logs `PANIC HALTED`). The RTC latch
+//!    is already committed; the chip stays parked until a manual reset
+//!    or reflash. RTC fast RAM is preserved across that reset.
 //! 3. On the next boot, [`consume_latch`] validates magic +
 //!    checksum and returns the snapshot, atomically clearing the
 //!    magic so the same crash isn't replayed every subsequent boot.

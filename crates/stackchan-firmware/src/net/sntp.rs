@@ -35,11 +35,7 @@ const RESYNC_INTERVAL_SECS: u64 = 3_600;
 /// Concrete shared-I²C handle the firmware threads through every async
 /// I²C consumer. Mirrors the alias `board::SharedI2c` but local to the
 /// module so the spawn signature stays self-contained.
-type SharedI2cBus = embassy_embedded_hal::shared_bus::asynch::i2c::I2cDevice<
-    'static,
-    embassy_sync::blocking_mutex::raw::NoopRawMutex,
-    esp_hal::i2c::master::I2c<'static, esp_hal::Async>,
->;
+type SharedI2cBus = crate::board::SharedI2c;
 
 /// Embassy task entry. Owns the dedicated UDP socket buffers + the
 /// I²C handle for the BM8563 — both threaded in by `main.rs` at
@@ -84,10 +80,15 @@ pub async fn sntp_task(stack: Stack<'static>, rtc_bus: SharedI2cBus, servers: Ve
     let mut state = link.get().await;
     loop {
         if matches!(state, WifiLinkState::Connected) {
+            // Publish the live DHCP address into the SSE/`/state`
+            // snapshot. The link is `Connected` as soon as the STA
+            // has associated, but `config_v4()` stays `None` until
+            // the embassy-net runner applies the DHCP lease — so
+            // poll briefly rather than publishing `None` and leaving
+            // the dashboard stuck on `connected: false`.
+            publish_link(stack).await;
+
             // Give DHCP a moment to settle once the link is up.
-            // Without an assigned address the UDP socket can't
-            // route the request.
-            Timer::after(Duration::from_secs(1)).await;
 
             let mut socket =
                 UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
@@ -109,9 +110,32 @@ pub async fn sntp_task(stack: Stack<'static>, rtc_bus: SharedI2cBus, servers: Ve
                     sleep_until_resync().await;
                 }
             }
+        } else if matches!(state, WifiLinkState::Disconnected) {
+            // Link dropped — clear the published address so the
+            // dashboard doesn't advertise a lease we no longer hold.
+            super::snapshot::update_wifi(false, None);
         }
         state = link.changed().await;
+
     }
+}
+
+/// Poll `config_v4()` for up to a second, publishing the first
+/// assigned address. The STA link can report `Connected` before
+/// DHCP completes; without this poll the dashboard's `/state` would
+/// stay `wifi.connected: false` even though the device is reachable.
+async fn publish_link(stack: Stack<'static>) {
+    for _ in 0..10 {
+        if let Some(cfg) = stack.config_v4() {
+            let ip = core::net::Ipv4Addr::from(cfg.address.address().octets());
+            super::snapshot::update_wifi(true, Some(ip));
+            return;
+        }
+        Timer::after(Duration::from_millis(100)).await;
+    }
+    // DHCP never delivered a lease within the window; keep the
+    // snapshot honest rather than advertising a phantom connection.
+    super::snapshot::update_wifi(false, None);
 }
 
 /// Try each configured server in order until one answers within the

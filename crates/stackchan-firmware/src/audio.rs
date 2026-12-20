@@ -50,19 +50,19 @@ use alloc::boxed::Box;
 use aw88298::Aw88298;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use embassy_sync::{
-    blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, pubsub::PubSubBehavior,
-    signal::Signal,
+    blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, signal::Signal,
 };
 use embassy_time::{Delay, Duration, Timer};
 use es7210::Es7210;
 use esp_hal::{
-    dma_circular_buffers,
+    dma_circular_buffers_chunk_size,
     i2s::master::{Channels, Config as I2sConfig, DataFormat, I2s},
     peripherals::{DMA_CH0, GPIO0, GPIO13, GPIO14, GPIO33, GPIO34, I2S0},
     time::Rate,
 };
 use micromath::F32Ext as _;
 use stackchan_core::voice::{Priority, Utterance};
+use static_cell::StaticCell;
 use stackchan_tts::{AudioSource, BakedBackend, RenderError, SpeechBackend};
 
 use crate::board::SharedI2c;
@@ -81,11 +81,21 @@ pub const BIT_DEPTH_BITS: u8 = 16;
 
 /// Size of the RX DMA circular buffer, in bytes.
 ///
-/// Sized to hold roughly ~100 ms of audio at 16 kHz × 16-bit mono
-/// (32 kB/s data rate → ~3.2 kB per 100 ms). Larger buffers tolerate
-/// longer consumer-side processing gaps; smaller ones tighten latency.
-/// 8 KiB is a comfortable middle ground and fits in internal SRAM
-/// (DMA-capable) without impacting the PSRAM framebuffer budget.
+/// 8 KiB ≈ 256 ms of audio at 16 kHz × 16-bit mono. Larger buffers
+/// tolerate longer consumer-side processing gaps; smaller ones tighten
+/// latency and use less internal `.bss`.
+///
+/// The ring runs during codec bring-up (MCLK/BCLK/LRCK must clock for
+/// ES7210 to answer I²C) before `run_rms_loop` starts popping, so
+/// [`drain_rx_ring`] empties it after each bring-up step. A ring that
+/// does wrap is no longer fatal: the patched `RxCircularState` (see
+/// `crates/esp-hal/README.md`) recomputes pending bytes from the
+/// consumer cursor instead of latching `DmaError::Late` forever, so a
+/// wrapped ring is simply drained on the next pop.
+///
+/// The buffer lives in internal `.bss` (function-level `static mut` via
+/// `declare_aligned_dma_buffer!`), so growing this const grows `.bss`
+/// in internal DRAM. Keep it as small as the bring-up burst allows.
 const RX_DMA_BYTES: usize = 8 * 1024;
 
 /// RMS analysis window, in samples. ~33 ms at 16 kHz — matches one
@@ -93,10 +103,14 @@ const RX_DMA_BYTES: usize = 8 * 1024;
 /// value on (almost) every tick.
 const RMS_WINDOW_SAMPLES: u32 = SAMPLE_RATE_HZ * 33 / 1000;
 
-/// Bytes per `pop` from the circular DMA tail. Sample-aligned (×2 = ×16-bit).
-/// 256 bytes ≈ 8 ms of audio: small enough that we don't sit idle
-/// waiting for a giant chunk, large enough to amortise pop overhead.
-const POP_SCRATCH_BYTES: usize = 256;
+/// Bytes per `pop` from the circular DMA tail, sample-aligned (×2 =
+/// ×16-bit). Must be at least one full DMA descriptor chunk: `pop` only
+/// re-arms whole descriptors, so a buffer smaller than the pending
+/// descriptor would make every pop return 0 bytes and spin. With the
+/// 512-byte descriptor chunk configured below, one chunk is 256 samples
+/// (16 ms); 4096 B drains several chunks per pop when they have piled
+/// up during a bring-up step.
+const POP_SCRATCH_BYTES: usize = 4096;
 
 /// Diagnostic log cadence inside the RMS loop. One info line every
 /// ~2 s of audio (60 windows × 33 ms ≈ 1.98 s) — enough to eyeball mic
@@ -115,7 +129,31 @@ const FULL_SCALE_SQ: f32 = 32768.0 * 32768.0;
 /// RX buffer because the TX feeder runs on a tighter schedule (it's
 /// pushing per-frame samples in close-to-real-time) and 128 ms is
 /// plenty of headroom for the embassy scheduler's worst-case latency.
+///
+/// Note the *effective* headroom depends on how the ring is split into
+/// descriptors — see [`AUDIO_DMA_CHUNK_BYTES`]. The ring is always
+/// owned by the DMA; the TX task can only refill a descriptor after
+/// the DMA has finished it, so the slack it has before the DMA wraps
+/// back onto that descriptor is the total length of the *other*
+/// descriptors in the chain.
 const TX_DMA_BYTES: usize = 4 * 1024;
+
+/// Descriptor chunk size for both audio circular-DMA rings.
+///
+/// esp-hal's default `CHUNK_SIZE` is 4092 bytes, which splits these
+/// rings into pathological chains: a 4 KiB TX ring became
+/// `[4092, 4, 0]`. The TX task only gets woken after the 4092-byte
+/// descriptor completes, and the DMA immediately moves on through the
+/// 4-byte (125 µs) and 0-byte descriptors back to the same 4092-byte
+/// buffer, so a refill had ~125 µs of slack (not the nominal 128 ms):
+/// every scheduler delay longer than that replayed stale bytes and
+/// dropped the fresh prefix — the audible periodic stutter during
+/// playback. 512 B divides both rings evenly (8 TX + 16 RX
+/// descriptors): each TX descriptor is 16 ms, so after one completes
+/// the DMA still has 7 × 16 ms = 112 ms of already-filled audio ahead
+/// of it before it needs the refilled slot. RX also gets uniform
+/// 16 ms wakeups instead of 4092/4092/8-byte fragments.
+const AUDIO_DMA_CHUNK_BYTES: usize = 512;
 
 /// Wire-side minimum dB for the percentile mapping. `volume_pct = 0`
 /// lands here; the mute path (`audio.muted = true` / `POST /mute`)
@@ -509,16 +547,19 @@ pub struct AudioFrame {
 /// PCM capture pub-sub — single-publisher (`run_rms_loop`) /
 /// multi-subscriber.
 ///
-/// Each subscriber gets its own read cursor; a lagging subscriber
-/// receives `WaitResult::Lagged(n_missed)` on its next read rather
-/// than blocking the publisher or stalling other subscribers. The
-/// publisher uses `publish_immediate` which never blocks — capacity
-/// pressure is observed via `Lagged` at the consumer, not via a
-/// drop counter at the producer.
+/// Each subscriber gets its own read cursor; the publisher uses the
+/// backpressured [`publish_waiting`] (poll `try_publish`, never drop-
+/// oldest), so a full queue stalls the audio task's RX drain (the 8 KiB
+/// circular DMA ring absorbs the audio in the meantime) instead of
+/// silently dropping the oldest queued frames. Consumers therefore
+/// never see [`embassy_sync::pubsub::WaitResult::Lagged`] on a healthy
+/// stream.
 ///
 /// `AUDIO_FRAME_PUBSUB_DEPTH × AudioFrame` ≈ 5 KB static. The
 /// per-subscriber state lives inside `Subscriber<'_, …>` and is
-/// freed on drop.
+/// freed on drop. Subscribers must drain continuously or be created
+/// lazily per capture; an idle registered subscriber would hold the
+/// queue and apply backpressure to the whole audio path.
 pub static AUDIO_FRAME_PUBSUB: embassy_sync::pubsub::PubSubChannel<
     CriticalSectionRawMutex,
     AudioFrame,
@@ -608,23 +649,28 @@ pub struct AudioPeripherals {
               the I²S → codec → TX ordering invariants for negligible benefit"
 )]
 pub async fn run_audio_task(mut p: AudioPeripherals) -> ! {
-    defmt::debug!(
+    defmt::info!("audio: task starting");
+    defmt::info!(
         "audio: I²S0 bring-up — {=u32} Hz / {=u8}-bit mono, MCLK {=u32} Hz",
         SAMPLE_RATE_HZ,
         BIT_DEPTH_BITS,
         MCLK_HZ,
     );
 
-    // RX + TX DMA buffers live on the task's stack via the
-    // `dma_circular_buffers!` macro — must be the *circular* variant
-    // since both halves drive `read_dma_circular_async` /
-    // `write_dma_circular_async`. The non-circular `dma_buffers!`
-    // sized only enough descriptors for a one-shot transfer; circular
-    // mode wraps and consumes more, surfacing as
-    // `DmaError(OutOfDescriptors)` at TX-start with the audible
-    // symptom of a cascade of `DmaError(Late)` retries on the RX side.
+    // RX + TX DMA buffers are function-level `static mut` (via
+    // `declare_aligned_dma_buffer!` in `dma_circular_buffers_chunk_size!`),
+    // so they land in internal `.bss`, not on the task stack. Must be the
+    // *circular* variant since both halves drive
+    // `read_dma_circular_async` / `write_dma_circular_async`.
     let (rx_buffer, rx_descriptors, tx_buffer, tx_descriptors) =
-        dma_circular_buffers!(RX_DMA_BYTES, TX_DMA_BYTES);
+        dma_circular_buffers_chunk_size!(RX_DMA_BYTES, TX_DMA_BYTES, AUDIO_DMA_CHUNK_BYTES);
+
+    // Single shared scratch for the bring-up drains and the steady-state
+    // RMS loop. Static (not on the task stack) because the embassy task
+    // stack is tight; sized to one descriptor chunk so `pop` always makes
+    // forward progress.
+    let scratch: &'static mut [u8; POP_SCRATCH_BYTES] =
+        SCRATCH_CELL.init([0u8; POP_SCRATCH_BYTES]);
 
     let i2s = match I2s::new(
         p.i2s,
@@ -663,6 +709,7 @@ pub async fn run_audio_task(mut p: AudioPeripherals) -> ! {
     // / LRCK are all clocking on their pins; ES7210 can now answer
     // I²C. The transfer keeps running for the lifetime of the task —
     // the RMS loop below pops samples off its tail.
+    defmt::info!("audio: calling read_dma_circular_async");
     let mut rx_transfer = match i2s_rx.read_dma_circular_async(rx_buffer) {
         Ok(t) => t,
         Err(e) => {
@@ -673,15 +720,20 @@ pub async fn run_audio_task(mut p: AudioPeripherals) -> ! {
             park_forever().await;
         }
     };
-    defmt::debug!("audio: I²S RX DMA running — MCLK / BCLK / LRCK clocking");
+    defmt::info!("audio: I²S RX DMA running — MCLK / BCLK / LRCK clocking");
 
-    // MCLK settle. ES7210 datasheet says "a few ms" but empirically
-    // (and per esp-adf), the chip can take longer to latch the clock
-    // domain on cold-boot — give it 200 ms.
-    Timer::after(Duration::from_millis(200)).await;
-
-    let mut delay = Delay;
+    // AW88298 lives past codec bring-up: the runtime volume/mute half
+    // of `join3` below keeps using it.
     let mut amp = Aw88298::new(p.amp_bus);
+
+    // Codec bring-up runs before the RMS loop starts in `join3` below,
+    // and RX DMA is already streaming the whole time. `RX_DMA_BYTES`
+    // (8 KiB) fills in ~256 ms at 32 kB/s. Each bring-up step below
+    // drains the ring via [`drain_rx_ring`] so the steady-state loop
+    // starts on fresh audio and the consumer never faces an 8 KiB
+    // backlog. (A wrapped ring is recoverable with the patched esp-hal,
+    // but draining keeps the turnaround latency low.)
+    let mut delay = Delay;
     match amp.init(&mut delay).await {
         Ok(()) => defmt::debug!(
             "audio: AW88298 ready — I²S 16 kHz mono, muted, boost off (un-mute deferred)"
@@ -694,14 +746,22 @@ pub async fn run_audio_task(mut p: AudioPeripherals) -> ! {
             park_forever().await;
         }
     }
+    drain_rx_ring(&mut rx_transfer, &mut scratch[..]).await;
+
+    // MCLK settle. ES7210 datasheet says "a few ms" but empirically
+    // (and per esp-adf) the chip can take longer to latch the clock
+    // domain on cold-boot — give it 200 ms.
+    Timer::after(Duration::from_millis(200)).await;
+    drain_rx_ring(&mut rx_transfer, &mut scratch[..]).await;
 
     // Diagnostic: scan the shared I²C bus to see which addresses ACK.
     // Useful for isolating "chip missing / power fault" from "chip
     // alive but firmware bug." Expected ACKs on the CoreS3:
     //   0x10/11 BMM150, 0x23 LTR-553, 0x34 AXP2101, 0x36 AW88298,
     //   0x38 FT6336U, 0x40 ES7210, 0x51 BM8563, 0x58 AW9523,
-    //   0x68/69 BMI270, 0x6F PY32.
+    //   0x6F PY32.
     scan_i2c_bus(&mut p.adc_bus).await;
+    drain_rx_ring(&mut rx_transfer, &mut scratch[..]).await;
 
     // ES7210 probe loop. If the first chip-ID read NACKs, retry up to
     // 5 × 100 ms — accommodates codecs that take a while to wake from
@@ -719,6 +779,7 @@ pub async fn run_audio_task(mut p: AudioPeripherals) -> ! {
                 );
                 attempt += 1;
                 Timer::after(Duration::from_millis(100)).await;
+                drain_rx_ring(&mut rx_transfer, &mut scratch[..]).await;
             }
             Err(e) => break Err(e),
         }
@@ -765,6 +826,11 @@ pub async fn run_audio_task(mut p: AudioPeripherals) -> ! {
         );
     }
 
+    let Ok(publisher) = AUDIO_FRAME_PUBSUB.publisher() else {
+        defmt::error!("audio: publisher slot exhausted; task parking");
+        park_forever().await;
+    };
+
     let mut tx_transfer = match i2s_tx.write_dma_circular_async(tx_buffer) {
         Ok(t) => t,
         Err(e) => {
@@ -774,12 +840,13 @@ pub async fn run_audio_task(mut p: AudioPeripherals) -> ! {
             );
             // RX still works — run the RMS loop without TX. Diverges
             // (`-> !`), so control flow doesn't fall through.
-            run_rms_loop(&mut rx_transfer).await
+            run_rms_loop(&mut rx_transfer, &mut scratch[..], &publisher).await
         }
     };
     defmt::debug!("audio: I²S TX DMA running — feeding silence");
 
     Timer::after(Duration::from_millis(u64::from(TX_SETTLE_MS))).await;
+    drain_rx_ring(&mut rx_transfer, &mut scratch[..]).await;
 
     // Honour the persisted mute state at boot. The default-config
     // path keeps the prior shipping behaviour (`muted = false` →
@@ -797,9 +864,6 @@ pub async fn run_audio_task(mut p: AudioPeripherals) -> ! {
         defmt::info!("audio: AW88298 un-muted — speaker live");
     }
 
-    // The TX queue is the single source of TX content from here on.
-    // Nothing is enqueued at boot — clips (boot greetings, low-battery
-    // alerts, pickup chirps) are pushed by their respective triggers.
     defmt::info!(
         "audio: bring-up complete — RX RMS loop ({=u32}-sample windows) + TX feeder (clip-queue driven)",
         RMS_WINDOW_SAMPLES,
@@ -812,7 +876,7 @@ pub async fn run_audio_task(mut p: AudioPeripherals) -> ! {
     // `amp` binding lives past init — moving it to a separate
     // embassy task would require an alternate I²C bus path.
     embassy_futures::join::join3(
-        run_rms_loop(&mut rx_transfer),
+        run_rms_loop(&mut rx_transfer, &mut scratch[..], &publisher),
         run_tx_loop(&mut tx_transfer),
         async {
             loop {
@@ -853,18 +917,103 @@ pub async fn run_audio_task(mut p: AudioPeripherals) -> ! {
     park_forever().await
 }
 
-/// Per-window RMS computation loop. Pops samples off the running
-/// circular DMA transfer, accumulates `sum(sample²)` for
-/// [`RMS_WINDOW_SAMPLES`] samples, then publishes the normalised RMS
-/// on [`AUDIO_RMS_SIGNAL`].
+/// Drain any audio the RX DMA has written since the last pop, without
+/// blocking when the ring is empty.
 ///
-/// Pulled out of [`run_audio_task`] mainly to keep that function a
-/// readable bring-up sequence; this fn owns its own state machine
-/// (accumulator, byte-carry, log throttle) and never returns.
+/// During codec bring-up RX DMA streams continuously but nothing pops
+/// the ring until `run_rms_loop` starts. `RX_DMA_BYTES` (8 KiB) fills
+/// in ~256 ms at the 32 kB/s I²S data rate; calling this after each
+/// bring-up step (each ≤ 200 ms) keeps the ring near empty so the
+/// steady-state loop starts with fresh audio instead of a backlog.
+///
+/// `pop` awaits `available()`, which blocks until data is queued — so
+/// an empty ring would hang forever. The pop is raced against a short
+/// timeout; the timeout wins when the ring is empty and the loop exits.
+/// `scratch` is the shared static buffer sized to one DMA descriptor
+/// chunk so each pop drains at least one full descriptor.
+async fn drain_rx_ring<BUFFER>(
+    rx_transfer: &mut esp_hal::i2s::master::asynch::I2sReadDmaTransferAsync<'_, BUFFER>,
+    scratch: &mut [u8],
+) {
+    use embassy_futures::select::{Either, select};
+
+    loop {
+        match select(
+            rx_transfer.pop(scratch),
+            Timer::after(Duration::from_micros(500)),
+        )
+        .await
+        {
+            // Timeout or error: the ring is empty (or unreadable) — no
+            // point blocking further.
+            Either::First(Ok(0) | Err(_)) | Either::Second(()) => break,
+            // More audio buffered (or one descriptor drained): keep
+            // draining until the ring empties.
+            Either::First(Ok(_)) => {}
+        }
+    }
+}
+
+/// Static backing for the pop scratch shared by the bring-up drains and
+/// the RMS loop. Sized [`POP_SCRATCH_BYTES`] (one DMA descriptor chunk)
+/// so every `pop` can drain a full descriptor; kept in `.bss` rather
+/// than on the embassy task stack.
+static SCRATCH_CELL: StaticCell<[u8; POP_SCRATCH_BYTES]> = StaticCell::new();
+
+/// Publish `frame`, waiting while the channel is full rather than
+/// dropping the oldest queued frame.
+///
+/// Deliberately polls [`Publisher::try_publish`] with a 1 ms timer
+/// instead of awaiting `Publisher::publish().await`: the latter parks
+/// the audio task (core 0) on a publisher waker that only the
+/// subscriber (wake-word task on core 1) can wake. On-device r7 showed
+/// that cross-core wake path wedging the whole system after the first
+/// camera-cascade stall filled the queue. The 1 ms timer stays on
+/// core 0's own timer queue and also keeps `join3`'s TX/amp arms
+/// polled while waiting. When the queue is not full (steady state)
+/// `try_publish` succeeds immediately on the first iteration.
+async fn publish_waiting(
+    publisher: &embassy_sync::pubsub::Publisher<
+        '_,
+        CriticalSectionRawMutex,
+        AudioFrame,
+        AUDIO_FRAME_PUBSUB_DEPTH,
+        AUDIO_FRAME_MAX_SUBSCRIBERS,
+        AUDIO_FRAME_MAX_PUBLISHERS,
+    >,
+    frame: AudioFrame,
+) {
+    let mut pending = frame;
+    loop {
+        match publisher.try_publish(pending) {
+            Ok(()) => return,
+            Err(frame) => {
+                pending = frame;
+                Timer::after(Duration::from_millis(1)).await;
+            }
+        }
+    }
+}
+
+/// Steady-state RMS + frame-publishing loop. Never returns.
+///
+/// Pops samples off the running circular DMA transfer, accumulates
+/// `sum(sample²)` for [`RMS_WINDOW_SAMPLES`] samples, publishes the
+/// normalised RMS on [`AUDIO_RMS_SIGNAL`], and feeds completed PCM
+/// frames into [`AUDIO_FRAME_PUBSUB`]. `scratch` is the shared static
+/// pop buffer (see [`SCRATCH_CELL`]).
 async fn run_rms_loop<BUFFER>(
     rx_transfer: &mut esp_hal::i2s::master::asynch::I2sReadDmaTransferAsync<'_, BUFFER>,
+    scratch: &mut [u8],
+    publisher: &embassy_sync::pubsub::Publisher<
+        '_,
+        CriticalSectionRawMutex,
+        AudioFrame,
+        AUDIO_FRAME_PUBSUB_DEPTH,
+        AUDIO_FRAME_MAX_SUBSCRIBERS,
+        AUDIO_FRAME_MAX_PUBLISHERS,
+    >,
 ) -> ! {
-    let mut scratch = [0u8; POP_SCRATCH_BYTES];
     // Per-window accumulator. Reset on every publish.
     let mut sum_sq: f32 = 0.0;
     let mut count: u32 = 0;
@@ -882,14 +1031,19 @@ async fn run_rms_loop<BUFFER>(
     let mut frame_buf = [0_i16; AUDIO_FRAME_SAMPLES];
     let mut frame_pos: usize = 0;
     let mut frame_sequence: u32 = 0;
+    defmt::info!("audio: entering RMS loop");
+    // Sample accounting for diagnostics: proves whether the RX DMA
+    // actually delivers audio bytes. Without it a pipeline that only
+    // ever sees `Ok(0)` pops is indistinguishable from one that is
+    // starved by DMA errors resetting `frame_pos`.
+    let mut samples_rx: u32 = 0;
+    let mut pops_ok: u32 = 0;
 
-    // Rate-limit the DMA-pop warning. The `Late` failure mode is
-    // self-perpetuating in `read_dma_circular_async` — once the
-    // descriptor chain wraps past the read pointer, every subsequent
-    // pop also returns `Late` until the transfer is rebuilt. Logging
-    // every retry at `warn` floods the defmt link (~100 lines/s) and
-    // hides every other log. Emit one `warn` per `LOG_EVERY_N_DMA_ERRS`
-    // pops so the symptom stays visible without drowning the channel.
+    // Rate-limit the DMA-pop warning. A persistent pop error would
+    // otherwise log on every retry and flood the defmt link, hiding
+    // every other log. Emit one `warn` per `LOG_EVERY_N_DMA_ERRS` pops
+    // so the symptom stays visible without drowning the channel.
+    // `consecutive_dma_errs` is reset on the next successful pop.
     let mut consecutive_dma_errs: u32 = 0;
     /// Log only every Nth consecutive pop error.
     #[allow(clippy::items_after_statements)]
@@ -897,15 +1051,29 @@ async fn run_rms_loop<BUFFER>(
 
     loop {
         // Watchdog heartbeat fires once per audio-task iteration, not
-        // once per completed RMS window. The DmaError(Late) path
-        // recovers via `continue` without producing an RMS sample, but
-        // the audio task itself is still alive — that's what the
-        // watchdog cares about. Producing-RMS-correctly is a separate
-        // concern that surfaces via the `audio: RMS …` debug logs.
+        // once per completed RMS window. The error path recovers via
+        // `continue` without producing an RMS sample, but the audio task
+        // itself is still alive — that's what the watchdog cares about.
         crate::watchdog::AUDIO.beat();
-        let n = match rx_transfer.pop(&mut scratch).await {
+        let n = match rx_transfer.pop(scratch).await {
             Ok(n) => {
+                // A successful pop ends any run of consecutive errors so
+                // the throttle applies per-error-streak, not per-boot.
                 consecutive_dma_errs = 0;
+                pops_ok += 1;
+                // Throttled: a full-descriptor pop (~4 KiB ≈ 128 ms of
+                // audio) lands ~8 times/s, so logging each one floods the
+                // defmt link and can starve the boot-time logs. One line
+                // per 100 pops (~13 s) keeps the "RX actually delivers
+                // audio" proof without the flood.
+                if pops_ok.is_multiple_of(100) {
+                    defmt::info!(
+                        "audio: rx pop ok total={=u32} bytes={=usize} samples_rx={=u32}",
+                        pops_ok,
+                        n,
+                        samples_rx,
+                    );
+                }
                 n
             }
             Err(e) => {
@@ -929,14 +1097,21 @@ async fn run_rms_loop<BUFFER>(
                 // partial frame on the floor instead — the next frame
                 // boundary lines up with the resync.
                 frame_pos = 0;
+                // Back off before retrying: without this the re-poll
+                // spins at full speed, starving the executor and (on a
+                // stalled ring) hammering the DMA state machine.
                 Timer::after(Duration::from_millis(10)).await;
                 continue;
             }
         };
         if n == 0 {
+            // Nothing drained despite `available() != 0`: leave the
+            // executor a slot so this cannot become a tight spin.
+            Timer::after(Duration::from_millis(1)).await;
             continue;
         }
 
+        samples_rx = samples_rx.saturating_add(u32::try_from(n).unwrap_or(u32::MAX));
         let mut bytes = &scratch[..n];
 
         // Reassemble the sample whose low byte was carried over from the
@@ -945,7 +1120,11 @@ async fn run_rms_loop<BUFFER>(
             if let Some((&high, rest)) = bytes.split_first() {
                 let sample = i16::from_le_bytes([low, high]);
                 accumulate(&mut sum_sq, &mut count, sample);
-                push_frame_sample(&mut frame_buf, &mut frame_pos, &mut frame_sequence, sample);
+                if let Some(frame) =
+                    push_frame_sample(&mut frame_buf, &mut frame_pos, &mut frame_sequence, sample)
+                {
+                    publish_waiting(publisher, frame).await;
+                }
                 bytes = rest;
             } else {
                 byte_carry = Some(low);
@@ -957,7 +1136,11 @@ async fn run_rms_loop<BUFFER>(
         for pair in &mut chunks {
             let sample = i16::from_le_bytes([pair[0], pair[1]]);
             accumulate(&mut sum_sq, &mut count, sample);
-            push_frame_sample(&mut frame_buf, &mut frame_pos, &mut frame_sequence, sample);
+            if let Some(frame) =
+                push_frame_sample(&mut frame_buf, &mut frame_pos, &mut frame_sequence, sample)
+            {
+                publish_waiting(publisher, frame).await;
+            }
 
             if count >= RMS_WINDOW_SAMPLES {
                 // `count` is bounded by `RMS_WINDOW_SAMPLES` (528 in
@@ -993,32 +1176,41 @@ async fn run_rms_loop<BUFFER>(
 
 /// Push one sample into the in-flight capture frame.
 ///
-/// When the frame fills, wraps the buffer into an [`AudioFrame`] and
-/// publishes it on [`AUDIO_FRAME_PUBSUB`] via `publish_immediate`
-/// (non-blocking; per-subscriber lag surfaces as
-/// [`embassy_sync::pubsub::WaitResult::Lagged`] on their next read,
-/// not as a producer-side failure). Bumps [`AUDIO_FRAME_CAPTURED`]
-/// and advances the local sequence counter.
+/// When the frame fills, wraps the buffer into an [`AudioFrame`], bumps
+/// [`AUDIO_FRAME_CAPTURED`], and returns it for the caller to hand to
+/// [`publish_waiting`]. Publishing with backpressure (rather than
+/// `publish_immediate`) stops the producer draining the RX DMA ring
+/// while every subscriber is behind, so the circular DMA buffer
+/// absorbs short consumer stalls instead of silently dropping the
+/// oldest queued frames.
 #[inline]
 fn push_frame_sample(
     frame_buf: &mut [i16; AUDIO_FRAME_SAMPLES],
     frame_pos: &mut usize,
     frame_sequence: &mut u32,
     sample: i16,
-) {
+) -> Option<AudioFrame> {
     frame_buf[*frame_pos] = sample;
     *frame_pos += 1;
     if *frame_pos < AUDIO_FRAME_SAMPLES {
-        return;
+        return None;
     }
     let frame = AudioFrame {
         samples: *frame_buf,
         sequence: *frame_sequence,
     };
-    AUDIO_FRAME_PUBSUB.publish_immediate(frame);
-    AUDIO_FRAME_CAPTURED.fetch_add(1, Ordering::Relaxed);
+    // Diagnostic: proves the producer actually delivers frames to
+    // `AUDIO_FRAME_PUBSUB`. Absent lines here mean every DMA pop
+    // error is discarding the in-flight frame before it can fill,
+    // which is exactly the "wake-word never sees audio" symptom.
+    // Throttled to every 100th frame (~2 s @ 50 frames/s) so a
+    // healthy pipeline doesn't drown the defmt channel.
+    if frame.sequence.is_multiple_of(100) {
+        defmt::info!("audio: publishing frame sequence={=u32}", frame.sequence);
+    }
     *frame_sequence = frame_sequence.wrapping_add(1);
     *frame_pos = 0;
+    Some(frame)
 }
 
 /// Add one i16 sample's contribution to the running window accumulator.

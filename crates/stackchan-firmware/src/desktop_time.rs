@@ -22,11 +22,10 @@
 //! detail handled by [`crate::wallclock::apply_offset`] downstream.
 
 use bm8563::{Bm8563, DateTime};
-use embassy_embedded_hal::shared_bus::asynch::i2c::I2cDevice;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 
-use crate::board::SharedI2cBus;
+use crate::board::{SharedI2c, SharedI2cBus};
 
 /// Request the RTC be set to the supplied Unix epoch seconds.
 ///
@@ -41,7 +40,7 @@ pub static DESKTOP_RTC_WRITE_REQUEST: Signal<CriticalSectionRawMutex, i64> = Sig
 /// same shared handle the SNTP / chime / sensor tasks use.
 #[embassy_executor::task]
 pub async fn desktop_time_task(i2c_bus: &'static SharedI2cBus) -> ! {
-    let mut bus = I2cDevice::new(i2c_bus);
+    let mut bus = SharedI2c::new(i2c_bus);
     let mut rtc = Bm8563::new(&mut bus);
     if let Err(e) = rtc.init().await {
         defmt::warn!(

@@ -172,7 +172,7 @@ impl Modifier for MouthFromAudio {
             None => {
                 self.current = target;
                 self.last_tick = Some(now);
-                entity.face.mouth.mouth_open = self.current;
+                entity.face.mouth.mouth_open = quantize_mouth_open(self.current);
                 return;
             }
             // Clamp dt to 1..=200 so a stalled render tick doesn't
@@ -204,8 +204,68 @@ impl Modifier for MouthFromAudio {
         )]
         let next = self.current + (target - self.current) * alpha;
         self.current = next;
-        entity.face.mouth.mouth_open = clamp_unit(self.current);
+        entity.face.mouth.mouth_open = quantize_mouth_open(self.current);
     }
+}
+
+/// Number of discrete levels `entity.face.mouth.mouth_open` is quantised
+/// to before it is written into the face.
+///
+/// Why this matters: `Face: PartialEq` compares `mouth_open` bit-for-bit
+/// to decide whether to redraw. A raw single-pole IIR decays
+/// geometrically toward the target and keeps changing by 1 ulp for
+/// dozens of ticks after the audio goes quiet — through f32 subnormals —
+/// so every tick looks "changed" and triggers a full-frame LCD blit.
+/// On the CoreS3 that blit is ~51 ms against a 33 ms render period; the
+/// resulting ticker catch-up loop starves every other embassy task on
+/// the executor (watchdog, audio, head, IMU all stop logging). Snapping
+/// the written value onto a 1/64 grid (≈0.6 px of mouth height per
+/// step) makes it settle on an exact, stable bit pattern — and zero
+/// exactly at zero, which also avoids slow subnormal arithmetic.
+const MOUTH_OPEN_QUANT_STEPS: f32 = 64.0;
+
+/// Snap `mouth_open` onto the [`MOUTH_OPEN_QUANT_STEPS`] grid.
+///
+/// `no_std` `core` has no `f32::round`, so rounding is done on the
+/// integer part. Inputs are clamped to `[0.0, 1.0]` first; non-finite
+/// values collapse to `0.0`.
+fn quantize_mouth_open(v: f32) -> f32 {
+    if !v.is_finite() || v <= 0.0 {
+        return 0.0;
+    }
+    if v >= 1.0 {
+        return 1.0;
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "v is clamped to (0, 1); scaled is in (0, 64), exact in f32"
+    )]
+    let scaled = v * MOUTH_OPEN_QUANT_STEPS;
+    // `scaled` is positive and < 64, so the saturating cast is exact.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "scaled ∈ (0, 64), truncation is lossless and fits u32"
+    )]
+    let floored = scaled as u32;
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "floored < 64, exact in f32"
+    )]
+    let frac = scaled - floored as f32;
+    let step = if frac >= 0.5 { floored + 1 } else { floored };
+    if step == 0 {
+        return 0.0;
+    }
+    if step >= 64 {
+        return 1.0;
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "step ∈ 1..=63, exact in f32"
+    )]
+    let out = step as f32 / MOUTH_OPEN_QUANT_STEPS;
+    out
 }
 
 /// Linear amplitude → dB. `20 * log10(x)` via a ln-based identity.
@@ -405,8 +465,45 @@ mod tests {
         }
         assert!(
             entity.face.mouth.mouth_open > 1.0 - TOL,
-            "expected settled ~1.0, got {}",
-            entity.face.mouth.mouth_open
+            "expected settled ~1.0, got {}", entity.face.mouth.mouth_open
+        );
+    }
+
+    #[test]
+    fn release_decay_settles_to_exact_zero_in_finitely_many_changes() {
+        // Regression: the raw IIR envelope decays through f32 subnormals,
+        // rewriting `mouth_open` by 1 ulp every tick for dozens of ticks.
+        // The firmware's `Face: PartialEq` dirty-check saw a change every
+        // tick → full-frame blit (51 ms) → ticker catch-up spin starved
+        // the whole executor. Quantisation must make the written value
+        // settle to exact 0.0 after a bounded number of changes.
+        let mut entity = Entity::default();
+        let mut mouth = MouthFromAudio::new();
+        run(&mut mouth, &mut entity, 0.3, 0);
+        assert!(entity.face.mouth.mouth_open > 0.0);
+
+        let mut prev = entity.face.mouth.mouth_open;
+        let mut changes: u32 = 0;
+        let mut ms: u64 = 33;
+        while ms < 20_000 {
+            run(&mut mouth, &mut entity, 1e-6, ms);
+            let cur = entity.face.mouth.mouth_open;
+            if cur != prev {
+                changes += 1;
+                // Every distinct written value is on the 1/64 grid.
+                let steps = cur * MOUTH_OPEN_QUANT_STEPS;
+                assert!(
+                    (steps - steps.trunc()).abs() < f32::EPSILON,
+                    "written value {cur} not on the quantisation grid"
+                );
+            }
+            prev = cur;
+            ms += 33;
+        }
+        assert_eq!(prev, 0.0, "mouth_open must settle to exact 0.0");
+        assert!(
+            changes <= MOUTH_OPEN_QUANT_STEPS as u32,
+            "expected ≤ 64 distinct written values, saw {changes}"
         );
     }
 

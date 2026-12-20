@@ -20,6 +20,10 @@ DEFMT_LOG = "info"
 target = "xtensa-esp32s3-none-elf"
 rustflags = [
     "-C", "link-arg=-nostartfiles",
+    # Route vendored ESP-SR's plain malloc/calloc through __wrap_* so large
+    # model/FFT buffers land in PSRAM instead of the 72 KiB internal pool.
+    "-C", "link-arg=-Wl,--wrap=malloc",
+    "-C", "link-arg=-Wl,--wrap=calloc",
     # esp-hal's linker script. Without it, `.rodata_desc.appdesc` lands
     # wherever the linker feels like, and the 2nd-stage bootloader reads
     # random code bytes as the ESP-IDF app descriptor — causing the

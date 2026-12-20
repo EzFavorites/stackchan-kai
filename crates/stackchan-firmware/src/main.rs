@@ -18,8 +18,10 @@
 // `panic`/`expect`/`unwrap` lints are a library-code rule; they don't
 // fit at the top of a `#[no_main]` binary.
 #![allow(clippy::panic, clippy::expect_used, clippy::unwrap_used)]
-// esp-rtos runs a single-core executor on this chip; `Send`-bounded
-// futures aren't meaningful here. The nursery lint fires on every task.
+// embassy tasks are polled on fixed cores (core 0 executor + the
+// wake-word/camera core 1 executor); `Send`-bounded futures aren't
+// meaningful across cooperative embassy task boundaries here. The
+// nursery lint fires on every task.
 #![allow(clippy::future_not_send)]
 
 extern crate alloc;
@@ -33,9 +35,8 @@ use board::{HeadDriverImpl, SharedI2c};
 use clock::HalClock;
 use core::cell::RefCell;
 use core::num::NonZeroU32;
-use embassy_embedded_hal::shared_bus::asynch::i2c::I2cDevice;
 use embassy_executor::Spawner;
-use embassy_time::{Delay, Duration, Ticker, Timer};
+use embassy_time::{Delay, Duration, Timer};
 use embedded_graphics::{
     Drawable,
     draw_target::DrawTarget,
@@ -47,20 +48,22 @@ use embedded_graphics::{
     text::{Alignment, Text},
 };
 // `RefCellDevice` shares the SPI2 bus between the LCD and the SD card
-// client. Single-core embassy + cooperative scheduling means the
-// `RefCell` borrow held during a blocking SPI transaction can't be
-// re-entered — task switches only happen at `.await` points, and
-// SPI transactions are entirely synchronous.
+// client. The LCD blit runs on the core-0 executor and every SPI
+// transaction there is synchronous, so the `RefCell` borrow cannot be
+// re-entered while held; SD I/O also lives on core 0 (boot / PUT
+// /settings only).
 use embedded_hal_bus::spi::RefCellDevice;
 use esp_hal::{
     Blocking,
     clock::CpuClock,
     gpio::{Flex, InputSignal, Level, Output, OutputConfig},
+    interrupt::software::SoftwareInterruptControl,
     rng::Rng,
     spi::{
         Mode as SpiMode,
         master::{Config as SpiConfig, Spi},
     },
+    system::Stack,
     time::Rate,
     timer::timg::TimerGroup,
 };
@@ -115,20 +118,28 @@ esp_bootloader_esp_idf::esp_app_desc!();
 static _APP_DESC_ANCHOR: &esp_bootloader_esp_idf::EspAppDesc = &ESP_APP_DESC;
 
 /// Panic handler. Records the panic into the persistent crash latch
-/// and triggers a software reset so the device recovers without
-/// human intervention. The next boot's main loop reads the latch
-/// and writes it to `/sd/CRASH.LOG` for post-mortem fetch via
-/// `GET /crash`.
+/// and then halts in place instead of resetting.
 ///
-/// `software_reset()` is the diverging terminator — it returns `!`,
-/// so the compiler sees a complete `!` path. The watchdog fires as
-/// a belt-and-suspenders backstop if the reset peripheral itself
-/// were to stall.
+/// Halt (rather than `software_reset`) is deliberate during development:
+/// an auto-reboot loop on a deterministic boot-time panic floods the defmt
+/// console and destroys the crime scene. Halting leaves the last log line,
+/// register state and RTC latch intact for inspection. The snapshot is
+/// still written to `/sd/CRASH.LOG` on the *next* manual reset / reflash
+/// via the boot path in `crash.rs`.
+///
+/// To restore auto-recovery for unattended deployment, replace the halt
+/// loop below with `esp_hal::system::software_reset()`.
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     defmt::error!("panic: {}", defmt::Display2Format(info));
     stackchan_firmware::crash::record_panic(info);
-    esp_hal::system::software_reset();
+    defmt::error!("PANIC HALTED — manual reset required (snapshot saved to RTC latch)");
+    // Diverging terminator that does not touch the reset peripheral. The
+    // embassy watchdog is a software task only (no hardware TWDT), so it
+    // cannot pull the chip out of this loop.
+    loop {
+        core::hint::spin_loop();
+    }
 }
 
 /// Internal SRAM heap, registered first so short-lived allocations (embassy
@@ -137,9 +148,107 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 /// the esp-generate default and leaves ample margin for `esp-rtos` state.
 const HEAP_SIZE: usize = 72 * 1024;
 
-/// Render cadence. 33 ms ≈ 30 FPS; `Ticker` corrects drift automatically
-/// if a single frame's `Face::draw` runs long (e.g. during a blink
-/// transition where every pixel changes).
+/// PSRAM-backed allocator for the ESP-SR C library, exported as a C symbol.
+///
+/// `esp-alloc` exposes `malloc` / `malloc_internal` but no PSRAM equivalent,
+/// so `esp_sr_sys` cannot satisfy `MALLOC_CAP_SPIRAM` requests (`WakeNet`'s
+/// ~300 KB of model weights and FFT tables) without spilling them into the
+/// 72 KiB internal heap and starving Wi-Fi task stacks. This shim allocates
+/// from the registered PSRAM region using the exact same 4-byte size header
+/// as `esp-alloc`'s `malloc`, so the ordinary C `free` releases it correctly.
+///
+/// # Safety
+///
+/// The caller must treat the returned pointer like `malloc`: it is null on
+/// failure, valid for `size` bytes on success, and must be released with the
+/// standard C `free` (never manually). Only call after the PSRAM heap region
+/// is registered at boot.
+#[allow(unsafe_code)] // C ABI export: raw heap header write + no_mangle symbol.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sr_malloc_psram(size: usize) -> *mut u8 {
+    use core::alloc::Layout;
+
+    let Some(total) = size.checked_add(4) else {
+        return core::ptr::null_mut();
+    };
+    let Ok(layout) = Layout::from_size_align(total, 4) else {
+        return core::ptr::null_mut();
+    };
+    // SAFETY: layout has non-zero size; allocation is from the PSRAM region
+    // registered at boot. Header format mirrors esp-alloc::malloc exactly:
+    // a 4-byte size prefix (align 4 guarantees the usize write is aligned).
+    let ptr = unsafe {
+        esp_alloc::HEAP.alloc_caps(esp_alloc::MemoryCapability::External.into(), layout)
+    };
+    if ptr.is_null() {
+        return ptr;
+    }
+    // `free` reads the header as `usize` from the same offset; the layout's
+    // align-4 guarantee makes this actually aligned on Xtensa (usize = 4 B).
+    unsafe { ptr.cast::<usize>().write_unaligned(total) };
+    unsafe { ptr.add(4) }
+}
+
+/// Size threshold above which a bare `malloc`/`calloc` is served from PSRAM.
+/// Vendored ESP-SR (`wakenet.a`) allocates model weights and FFT tables via
+/// plain `malloc` with no caps hint; at ~300 KB total they exhaust the
+/// 72 KiB internal pool and starve Wi-Fi task stacks. Small allocations stay
+/// on the internal heap via the real allocator.
+const PSRAM_MALLOC_THRESHOLD: usize = 1024;
+
+// `--wrap=malloc` / `--wrap=calloc` redirect the vendored C library's plain
+// allocations here. `__real_*` are the actual esp-alloc symbols.
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    fn __real_malloc(size: usize) -> *mut u8;
+    fn __real_calloc(count: usize, size: usize) -> *mut u8;
+}
+
+/// `--wrap=malloc` interposer: large blocks to PSRAM, small to internal.
+///
+/// # Safety
+///
+/// Same contract as C `malloc`: null on failure, otherwise `size` usable
+/// bytes freed with `free`. Installed via `-Wl,--wrap=malloc` at link time.
+#[allow(unsafe_code)] // C ABI wrappers linked via --wrap.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __wrap_malloc(size: usize) -> *mut u8 {
+    if size > PSRAM_MALLOC_THRESHOLD {
+        unsafe { sr_malloc_psram(size) }
+    } else {
+        unsafe { __real_malloc(size) }
+    }
+}
+
+/// `--wrap=calloc` interposer: large blocks to PSRAM, small to internal.
+///
+/// # Safety
+///
+/// Same contract as C `calloc`: zeroed memory, null on failure, freed with
+/// `free`. Installed via `-Wl,--wrap=calloc` at link time.
+#[allow(unsafe_code)] // C ABI wrappers linked via --wrap.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __wrap_calloc(count: usize, size: usize) -> *mut u8 {
+    let Some(total) = count.checked_mul(size) else {
+        return core::ptr::null_mut();
+    };
+    if total > PSRAM_MALLOC_THRESHOLD {
+        let p = unsafe { sr_malloc_psram(total) };
+        if !p.is_null() {
+            unsafe { core::ptr::write_bytes(p, 0, total) };
+        }
+        p
+    } else {
+        unsafe { __real_calloc(count, size) }
+    }
+}
+
+/// Render cadence. 33 ms ≈ 30 FPS.
+///
+/// The loop paces itself with an explicit deadline (`next_frame_at`) rather
+/// than `Ticker::every`: a frame whose body exceeds the period (a full-frame
+/// blit alone is ~51 ms) must resync from "now" instead of catching up, or it
+/// would spin back-to-back and starve every other task on the executor.
 const FRAME_PERIOD_MS: u64 = 33;
 
 /// Head-update cadence. 20 ms = 50 Hz, matching the `SCServo`
@@ -161,6 +270,125 @@ type LcdDisplay = mipidsi::Display<
     ILI9342CRgb565,
     NoResetPin,
 >;
+
+/// Rows per cooperative LCD blit band.
+///
+/// A full 320×240 RGB565 frame is 153 600 bytes and the blocking SPI2
+/// transfer takes ~51 ms — longer than the 33 ms render period and
+/// enough to starve every 10–20 ms I²C / head / audio poll sharing the
+/// executor whenever the face changes. Splitting the blit into
+/// horizontal bands (mipidsi emits a GRAM window + bulk write per
+/// rectangle) and yielding between bands caps uninterrupted blocking
+/// at one band (~20 rows ≈ 12.8 KB ≈ 4 ms) while the LCD ends up with
+/// the same complete frame.
+const BLIT_BAND_ROWS: u32 = 20;
+
+/// Pixel source for [`blit_banded`]. Avatar frames already live as
+/// `Rgb565` in the framebuffer; camera frames are big-endian RGB565
+/// byte pairs captured by the GC0308.
+#[derive(Clone, Copy)]
+enum BlitSource<'a> {
+    /// Avatar framebuffer slice (row-major `FB_WIDTH × FB_HEIGHT`) plus
+    /// the half-open `(min_x, min_y, max_x, max_y)` region to push.
+    /// `None` = whole frame.
+    Avatar {
+        /// Row-major avatar pixels (`FB_WIDTH × FB_HEIGHT`).
+        pixels: &'a [Rgb565],
+        /// Half-open `(min_x, min_y, max_x, max_y)` region to push;
+        /// `None` = whole frame.
+        region: Option<(u32, u32, u32, u32)>,
+    },
+    /// Camera frame bytes (row-major `FB_WIDTH × FB_HEIGHT × 2`).
+    Camera(&'a [u8]),
+}
+
+/// Union of two half-open `(min_x, min_y, max_x, max_y)` rectangles.
+fn union_rect(
+    a: Option<(u32, u32, u32, u32)>,
+    b: Option<(u32, u32, u32, u32)>,
+) -> Option<(u32, u32, u32, u32)> {
+    match (a, b) {
+        (Some((ax0, ay0, ax1, ay1)), Some((bx0, by0, bx1, by1))) => {
+            Some((ax0.min(bx0), ay0.min(by0), ax1.max(bx1), ay1.max(by1)))
+        }
+        (Some(r), None) | (None, Some(r)) => Some(r),
+        (None, None) => None,
+    }
+}
+
+/// Blit a frame — or only the avatar's dirty region — to the LCD in
+/// [`BLIT_BAND_ROWS`]-row bands, yielding cooperatively between bands
+/// so I²C / head / audio tasks on the same executor keep running.
+/// Returns `true` when every band transferred successfully.
+async fn blit_banded(display: &mut LcdDisplay, source: BlitSource<'_>) -> bool {
+    let row_pixels = FB_WIDTH as usize;
+    let (x0, y0, x1, y1) = match source {
+        BlitSource::Avatar {
+            region: Some((x0, y0, x1, y1)),
+            ..
+        } => (
+            x0.min(FB_WIDTH),
+            y0.min(FB_HEIGHT),
+            x1.min(FB_WIDTH),
+            y1.min(FB_HEIGHT),
+        ),
+        _ => (0, 0, FB_WIDTH, FB_HEIGHT),
+    };
+    if x0 >= x1 || y0 >= y1 {
+        return true;
+    }
+    let width = x1 - x0;
+    let x0_usize = x0 as usize;
+    let width_usize = width as usize;
+    let mut y = y0;
+    while y < y1 {
+        let rows = BLIT_BAND_ROWS.min(y1 - y);
+        let band = Rectangle::new(
+            EgPoint::new(i32::try_from(x0).unwrap_or(0), i32::try_from(y).unwrap_or(0)),
+            Size::new(width, rows),
+        );
+        let res = match source {
+            BlitSource::Avatar { pixels, .. } => {
+                let band_y0 = y as usize;
+                let band_y1 = band_y0 + rows as usize;
+                let pixels_in_band = (band_y0..band_y1).flat_map(move |row| {
+                    let start = row * row_pixels + x0_usize;
+                    pixels[start..start + width_usize].iter().copied()
+                });
+                display.fill_contiguous(&band, pixels_in_band)
+            }
+            BlitSource::Camera(bytes) => {
+                let start = (y as usize) * row_pixels;
+                let count = (rows as usize) * row_pixels;
+                let band_bytes = &bytes[start * 2..(start + count) * 2];
+                let pixels = band_bytes.chunks_exact(2).map(|chunk| {
+                    Rgb565::from(RawU16::new(
+                        (u16::from(chunk[0]) << 8) | u16::from(chunk[1]),
+                    ))
+                });
+                display.fill_contiguous(&band, pixels)
+            }
+        };
+        if let Err(e) = res {
+            defmt::error!(
+                "render: blit failed at y={=u32}: {}",
+                y,
+                defmt::Debug2Format(&e)
+            );
+            return false;
+        }
+        y += rows;
+        if y < y1 {
+            // Give timer-driven tasks (10 ms IMU, 20 ms head, 16 ms
+            // touch) a real scheduling point. `yield_now` re-queues this
+            // task immediately and often runs it again before a timer
+            // whose IRQ fired during the blocking band; sleeping 1 ms
+            // keeps core-0 poll cadence within the watchdog budget.
+            Timer::after(Duration::from_millis(1)).await;
+        }
+    }
+    true
+}
 
 /// 30 FPS render task. Double-buffered via a PSRAM-backed [`Framebuffer`]:
 /// each frame we run the modifier stack, draw the avatar into the off-screen
@@ -297,6 +525,11 @@ async fn render_task(
     // Last on-screen toast. Same dirty-check escape as `last_passkey`:
     // a toast push needs to redraw even when the face hasn't changed.
     let mut last_toast: Option<toast::ToastDisplay> = None;
+    // Dirty box (min_x, min_y, max_x, max_y) of the avatar frame last
+    // successfully pushed to the LCD. Unioned with the current frame's
+    // dirty box so a partial blit covers both the new pixels and the
+    // cleared remains of the previous frame.
+    let mut last_dirty: Option<(u32, u32, u32, u32)> = None;
     // Last instant TX was observed playing. Drives the post-playback
     // tail of the audio_rms gate so the mic doesn't pick up the
     // speaker's residual response immediately after a chirp ends.
@@ -305,6 +538,11 @@ async fn render_task(
     // unless the `tracking-trace` cargo feature is on; see
     // [`tracking_trace`] for what the feature-on path emits.
     let mut tracking_trace = tracking_trace::TraceState::new();
+    let mut perf_frames: u32 = 0;
+    let mut perf_blits: u32 = 0;
+    let mut perf_blit_us: u64 = 0;
+    let mut perf_draw_us: u64 = 0;
+    let mut perf_t0 = embassy_time::Instant::now();
 
     // Build the Director and register the canonical modifier stack
     // plus skills (via add_skill).
@@ -391,9 +629,15 @@ async fn render_task(
     let mut latest_camera_frame: Option<&'static [u8]> = None;
 
     // Pre-compute the blit rect once; it never changes.
-    let canvas = Rectangle::new(EgPoint::zero(), Size::new(FB_WIDTH, FB_HEIGHT));
 
-    let mut ticker = Ticker::every(Duration::from_millis(FRAME_PERIOD_MS));
+    // Frame pacer: sleep until the next deadline, and on overrun resync
+    // rather than catch up. `embassy_time::Ticker::next()` returns `Ready`
+    // immediately while behind, so a frame body longer than the period
+    // (a full-frame blit alone is ~51 ms against this 33 ms period) would
+    // loop back-to-back without ever awaiting `Pending` and starve every
+    // other task on the executor.
+    let frame_period = Duration::from_millis(FRAME_PERIOD_MS);
+    let mut next_frame_at = embassy_time::Instant::now() + frame_period;
     defmt::info!("render task: {=u64} ms tick", FRAME_PERIOD_MS);
 
     loop {
@@ -409,6 +653,11 @@ async fn render_task(
             && active != camera_mode
         {
             camera_mode = active;
+            if active {
+                // Camera frames are only snapshotted while preview is
+                // active; drop any slice cached from a previous session.
+                latest_camera_frame = None;
+            }
             let phrase = if active {
                 PhraseId::CameraModeEnteredChirp
             } else {
@@ -418,6 +667,9 @@ async fn render_task(
                 defmt::warn!("audio: camera-mode chirp dropped ({:?})", e);
             }
         }
+        // Tell the camera task whether to snapshot frames for the LCD.
+        // Avatar mode skips the ~34 ms PSRAM copy entirely.
+        camera::PREVIEW_ACTIVE.store(camera_mode, core::sync::atomic::Ordering::Relaxed);
         // Drain any newly completed camera frame slice. Latest-wins:
         // we hold the most recent slice ref until the camera task
         // publishes a fresher one.
@@ -683,6 +935,10 @@ async fn render_task(
             entity.mind.mood,
             entity.face.geometry,
         );
+        net::snapshot::update_battery(
+            entity.perception.battery_percent,
+            None,
+        );
         // Push the latest snapshot to any connected SSE subscribers.
         // Throttled internally so a 30 Hz render doesn't firehose
         // GET /state/stream clients.
@@ -714,19 +970,10 @@ async fn render_task(
         //  - avatar mode: the existing `frame_eq`-gated avatar blit.
         if camera_mode {
             if let Some(frame) = latest_camera_frame {
-                let pixels = frame.chunks_exact(2).map(|chunk| {
-                    Rgb565::from(RawU16::new(
-                        (u16::from(chunk[0]) << 8) | u16::from(chunk[1]),
-                    ))
-                });
-                match display.fill_contiguous(&canvas, pixels) {
-                    Ok(()) => {}
-                    Err(e) => {
-                        defmt::error!("render: camera blit failed: {}", defmt::Debug2Format(&e));
-                    }
-                }
+                let _ = blit_banded(&mut display, BlitSource::Camera(frame)).await;
             }
             last_rendered = None;
+            last_dirty = None;
         } else {
             // Avatar mode: redraw whenever the face changed OR the BLE
             // pairing passkey transitioned (visible/hidden/different).
@@ -751,25 +998,87 @@ async fn render_task(
                 // Draw is Infallible on `Framebuffer`; the `let _ =`
                 // discards the `Result<(), Infallible>` without
                 // triggering unwrap lints.
+                let pd0 = embassy_time::Instant::now();
                 let _ = entity.face.draw(&mut fb);
+                perf_draw_us += pd0.elapsed().as_micros();
                 if let Some(passkey) = current_passkey {
                     draw_passkey_overlay(&mut fb, passkey);
                 }
                 if let Some(t) = current_toast.as_ref() {
                     draw_toast_overlay(&mut fb, t);
                 }
-                match display.fill_contiguous(&canvas, fb.as_slice().iter().copied()) {
-                    Ok(()) => {
-                        last_rendered = Some(entity.face);
-                        last_passkey = current_passkey;
-                        last_toast = current_toast;
-                    }
-                    Err(e) => defmt::error!("render: blit failed: {}", defmt::Debug2Format(&e)),
+                // Only push what can differ on the LCD: this frame's
+                // dirty box united with last frame's (whose pixels were
+                // just cleared back to background in the buffer, so the
+                // LCD must repaint them too). Full-frame on the first
+                // avatar frame after boot / camera mode, or whenever the
+                // palette background changed (whole canvas repainted).
+                let current_dirty = fb.dirty_bounds();
+                let region = if last_rendered.is_none() || fb.last_clear_was_full() {
+                    None
+                } else {
+                    union_rect(last_dirty, current_dirty)
+                };
+                let pb0 = embassy_time::Instant::now();
+                let blit_ok = blit_banded(
+                    &mut display,
+                    BlitSource::Avatar {
+                        pixels: fb.as_slice(),
+                        region,
+                    },
+                )
+                .await;
+                perf_blit_us += pb0.elapsed().as_micros();
+                perf_blits += 1;
+                if blit_ok {
+                    last_rendered = Some(entity.face);
+                    last_passkey = current_passkey;
+                    last_toast = current_toast;
+                    last_dirty = current_dirty;
+                } else {
+                    // Unknown on-LCD state after a partial transfer:
+                    // force a full redraw + full blit on the next tick.
+                    last_rendered = None;
+                    last_dirty = None;
                 }
             }
         }
 
-        ticker.next().await;
+        perf_frames += 1;
+        if perf_frames >= 30 {
+            let elapsed_ms = perf_t0.elapsed().as_millis();
+            let blit_avg = if perf_blits == 0 {
+                0
+            } else {
+                perf_blit_us / u64::from(perf_blits)
+            };
+            let draw_avg = if perf_blits == 0 {
+                0
+            } else {
+                perf_draw_us / u64::from(perf_blits)
+            };
+            defmt::info!(
+                "render: perf frames={=u32} loop_ms_avg={=u64} blit_n={=u32} blit_us_avg={=u64} draw_us_avg={=u64}",
+                perf_frames,
+                elapsed_ms / u64::from(perf_frames),
+                perf_blits,
+                blit_avg,
+                draw_avg,
+            );
+            perf_frames = 0;
+            perf_blits = 0;
+            perf_blit_us = 0;
+            perf_draw_us = 0;
+            perf_t0 = embassy_time::Instant::now();
+        }
+        let now_t = embassy_time::Instant::now();
+        if next_frame_at <= now_t {
+            // This tick overran its period: restart the cadence from
+            // now instead of spinning to catch up on missed ticks.
+            next_frame_at = now_t + frame_period;
+        }
+        Timer::at(next_frame_at).await;
+        next_frame_at += frame_period;
     }
 }
 
@@ -866,8 +1175,12 @@ fn draw_passkey_overlay(fb: &mut Framebuffer, passkey: u32) {
 async fn head_task(mut driver: HeadDriverImpl) {
     /// Poll position every N command ticks. `HEAD_PERIOD_MS` × N = 1 s.
     const POSITION_POLL_EVERY: u32 = 50;
-    /// Per-read timeout for the `read_position` calls.
-    const READ_TIMEOUT_MS: u64 = 10;
+    /// Per-read upper bound for the `read_position` calls: 30 ms covers two half-duplex `SCServo`
+    /// request/response round-trips (each preceded by a ≤300 µs RX
+    /// flush) even when the core-0 executor is descheduled by a
+    /// full-frame LCD band blit or a Wi-Fi interrupt burst. 10 ms
+    /// timed out ~9 times / 72 s under steady load.
+    const READ_TIMEOUT_MS: u64 = 30;
 
     let clock = HalClock;
     let auto_release_ms: u64 = u64::from(
@@ -877,9 +1190,15 @@ async fn head_task(mut driver: HeadDriverImpl) {
             .as_ref()
             .map_or(0_u32, |c| c.behavior.auto_torque_release_ms),
     );
-    let mut ticker = Ticker::every(Duration::from_millis(HEAD_PERIOD_MS));
     let mut current = stackchan_core::Pose::NEUTRAL;
     let mut last_commanded = current;
+    // Last pose confirmed written to the servos. The bus is only
+    // touched when the commanded pose actually changes: repeating an
+    // identical goal position every 20 ms buys nothing (the servo
+    // holds its goal internally) and adds two UART frames + two ack
+    // drains per tick, which is pure noise on a half-duplex bus that
+    // must also carry the 1 Hz position read-back.
+    let mut last_written: Option<stackchan_core::Pose> = None;
     let mut last_pose_change_at = clock.now();
     let mut torque_released = false;
     let mut offsets = head::HeadOffsets::default();
@@ -935,8 +1254,17 @@ async fn head_task(mut driver: HeadDriverImpl) {
             }
         }
         let commanded = offsets.apply(current);
-        if let Err(e) = driver.set_pose(commanded, now).await {
-            defmt::warn!("head: SCServo write failed: {}", defmt::Debug2Format(&e));
+        let pose_dirty = last_written.is_none_or(|p| {
+            p.pan_deg.to_bits() != commanded.pan_deg.to_bits()
+                || p.tilt_deg.to_bits() != commanded.tilt_deg.to_bits()
+        });
+        if pose_dirty {
+            match driver.set_pose(commanded, now).await {
+                Ok(()) => last_written = Some(commanded),
+                Err(e) => {
+                    defmt::warn!("head: SCServo write failed: {}", defmt::Debug2Format(&e));
+                }
+            }
         }
         if auto_release_ms > 0
             && !torque_released
@@ -981,7 +1309,7 @@ async fn head_task(mut driver: HeadDriverImpl) {
                 }
             }
         }
-        ticker.next().await;
+        Timer::after(Duration::from_millis(HEAD_PERIOD_MS)).await;
     }
 }
 
@@ -1104,6 +1432,10 @@ async fn main(spawner: Spawner) -> ! {
     //      lives in. Registered second so small allocs don't waste PSRAM.
     esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: HEAP_SIZE);
     esp_alloc::psram_allocator!(peripherals.PSRAM, esp_hal::psram);
+    defmt::info!(
+        "heap: internal_free={=usize}",
+        esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::Internal.into()),
+    );
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0);
@@ -1370,7 +1702,7 @@ async fn main(spawner: Spawner) -> ! {
     )) {
         defmt::panic!("spawn(esp_now_task) failed: {}", defmt::Debug2Format(&e));
     }
-    let sntp_rtc_bus = I2cDevice::new(board_io.i2c_bus);
+    let sntp_rtc_bus = SharedI2c::new(board_io.i2c_bus);
     if let Err(e) = spawner.spawn(net::sntp::sntp_task(
         net_stack,
         sntp_rtc_bus,
@@ -1523,12 +1855,12 @@ async fn main(spawner: Spawner) -> ! {
             defmt::Debug2Format(&net_config.behavior.wake_word_model),
         );
     }
-    if let Err(e) = spawner.spawn(stackchan_firmware::wake_word::wake_word_task(
-        net_config.behavior.wake_word_enabled,
-        wake_word_model,
-    )) {
-        defmt::panic!("spawn(wake_word_task) failed: {}", defmt::Debug2Format(&e));
-    }
+    let mut model_str = heapless::String::<32>::new();
+    let _ = model_str.push_str(&net_config.behavior.wake_word_model);
+    let wake_word_enabled = net_config.behavior.wake_word_enabled;
+    // `wake_word_task` is spawned onto the second core's executor
+    // alongside the camera task below — see the `start_second_core`
+    // block after `camera_periph` is assembled.
 
     // Spoken locale for firmware-initiated speech (chime / reminders /
     // desktop-permission chirps). Empty `behavior.speech_locale` resolves
@@ -1732,28 +2064,28 @@ async fn main(spawner: Spawner) -> ! {
     if let Err(e) = spawner.spawn(touch_task(board_io.i2c)) {
         defmt::panic!("spawn touch_task failed: {}", defmt::Debug2Format(&e));
     }
-    if let Err(e) = spawner.spawn(body_touch_task(I2cDevice::new(board_io.i2c_bus))) {
+    if let Err(e) = spawner.spawn(body_touch_task(SharedI2c::new(board_io.i2c_bus))) {
         defmt::panic!("spawn body_touch_task failed: {}", defmt::Debug2Format(&e));
     }
     // Three more shared-bus handles onto the same I²C0. The
     // `I2cDevice` wrapper serialises concurrent access so each task
     // can own a handle without contention bookkeeping.
-    if let Err(e) = spawner.spawn(imu_task(I2cDevice::new(board_io.i2c_bus))) {
+    if let Err(e) = spawner.spawn(imu_task(SharedI2c::new(board_io.i2c_bus))) {
         defmt::panic!("spawn imu_task failed: {}", defmt::Debug2Format(&e));
     }
-    if let Err(e) = spawner.spawn(ambient_task(I2cDevice::new(board_io.i2c_bus))) {
+    if let Err(e) = spawner.spawn(ambient_task(SharedI2c::new(board_io.i2c_bus))) {
         defmt::panic!("spawn ambient_task failed: {}", defmt::Debug2Format(&e));
     }
-    if let Err(e) = spawner.spawn(button_task(I2cDevice::new(board_io.i2c_bus))) {
+    if let Err(e) = spawner.spawn(button_task(SharedI2c::new(board_io.i2c_bus))) {
         defmt::panic!("spawn button_task failed: {}", defmt::Debug2Format(&e));
     }
     if let Err(e) = spawner.spawn(ir_task(peripherals.RMT, peripherals.GPIO21)) {
         defmt::panic!("spawn ir_task failed: {}", defmt::Debug2Format(&e));
     }
-    if let Err(e) = spawner.spawn(led_task(I2cDevice::new(board_io.i2c_bus))) {
+    if let Err(e) = spawner.spawn(led_task(SharedI2c::new(board_io.i2c_bus))) {
         defmt::panic!("spawn led_task failed: {}", defmt::Debug2Format(&e));
     }
-    if let Err(e) = spawner.spawn(power_task(I2cDevice::new(board_io.i2c_bus))) {
+    if let Err(e) = spawner.spawn(power_task(SharedI2c::new(board_io.i2c_bus))) {
         defmt::panic!("spawn power_task failed: {}", defmt::Debug2Format(&e));
     }
     if let Err(e) = spawner.spawn(watchdog_task()) {
@@ -1781,8 +2113,8 @@ async fn main(spawner: Spawner) -> ! {
         ws: peripherals.GPIO33,
         din: peripherals.GPIO14,
         dout: peripherals.GPIO13,
-        amp_bus: I2cDevice::new(board_io.i2c_bus),
-        adc_bus: I2cDevice::new(board_io.i2c_bus),
+        amp_bus: SharedI2c::new(board_io.i2c_bus),
+        adc_bus: SharedI2c::new(board_io.i2c_bus),
     };
     if let Err(e) = spawner.spawn(audio_task(audio_periph)) {
         defmt::panic!("spawn audio_task failed: {}", defmt::Debug2Format(&e));
@@ -1800,7 +2132,7 @@ async fn main(spawner: Spawner) -> ! {
     let camera_periph = camera::CameraPeripherals {
         lcd_cam: peripherals.LCD_CAM,
         dma: peripherals.DMA_CH1,
-        i2c: I2cDevice::new(board_io.i2c_bus),
+        i2c: SharedI2c::new(board_io.i2c_bus),
         pclk: peripherals.GPIO45,
         href: peripherals.GPIO38,
         vsync: peripherals.GPIO46,
@@ -1813,16 +2145,51 @@ async fn main(spawner: Spawner) -> ! {
         d6: peripherals.GPIO48,
         d7: peripherals.GPIO47,
     };
-    if let Err(e) = spawner.spawn(camera_task(camera_periph)) {
-        defmt::panic!("spawn camera_task failed: {}", defmt::Debug2Format(&e));
-    }
+    // Second-core executor: WakeNet `detect` blocks ~9.25 ms per
+    // 32 ms chunk (~29 % CPU) and the camera tracker + face cascade
+    // block ~9 ms per frame + ~230 ms per cascade frame (~22 % CPU).
+    // Both are synchronous compute loops that cannot yield mid-call;
+    // on the single core-0 executor they left 10–20 ms I²C / head /
+    // audio polls starved for hundreds of ms. Running them on the
+    // ESP32-S3's second core (its own thread-mode embassy executor)
+    // keeps core 0 free for the real-time I/O and render loops.
+    // `esp-radio` was initialised above on core 0 and records
+    // `Cpu::current()` as its task core, so Wi-Fi stays on core 0.
+    let sw_ints = SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
+    #[allow(clippy::items_after_statements)]
+    static CORE1_STACK: StaticCell<Stack<{ 24 * 1024 }>> = StaticCell::new();
+    #[allow(clippy::items_after_statements)]
+    static CORE1_EXECUTOR: StaticCell<esp_rtos::embassy::Executor> = StaticCell::new();
+    esp_rtos::start_second_core(
+        peripherals.CPU_CTRL,
+        sw_ints.software_interrupt0,
+        sw_ints.software_interrupt1,
+        CORE1_STACK.init(Stack::new()),
+        move || {
+            let executor = CORE1_EXECUTOR.init(esp_rtos::embassy::Executor::new());
+            executor.run(|spawner| {
+                if let Err(e) = spawner.spawn(stackchan_firmware::wake_word::wake_word_task(
+                    wake_word_enabled,
+                    model_str,
+                )) {
+                    defmt::panic!(
+                        "spawn(wake_word_task) on core1 failed: {}",
+                        defmt::Debug2Format(&e)
+                    );
+                }
+                if let Err(e) = spawner.spawn(camera_task(camera_periph)) {
+                    defmt::panic!("spawn(camera_task) on core1 failed: {}", defmt::Debug2Format(&e));
+                }
+            })
+        },
+    );
 
     // One-shot wall-clock read for the boot-log timestamp. RTC
     // failures are warn-only (logged inside `wallclock::read_datetime`);
     // we just skip the timestamped log line when no reading is
     // available. The boot greeting clips remain available for explicit
     // playback via `audio-bench`.
-    let rtc_bus = I2cDevice::new(board_io.i2c_bus);
+    let rtc_bus = SharedI2c::new(board_io.i2c_bus);
     if let Some(dt) = wallclock::read_datetime(rtc_bus).await {
         let mut rtc_buf = [0u8; 19];
         defmt::info!(

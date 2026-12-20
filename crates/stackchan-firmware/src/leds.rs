@@ -22,7 +22,7 @@
 //! keep running whether or not the ring is alive.
 
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
-use embassy_time::{Duration, Ticker, Timer};
+use embassy_time::{Duration, Timer};
 use stackchan_core::{Entity, Instant, LED_COUNT, LedFrame, render_leds};
 
 use crate::board::SharedI2c;
@@ -75,9 +75,8 @@ pub async fn run_led_loop(i2c: SharedI2c) -> ! {
     // Steady-state: drain the signal at 30 Hz and push whatever the
     // render task published. If nothing was published this tick, skip
     // the wire write — the ring holds the last frame.
-    let mut ticker = Ticker::every(Duration::from_hz(PUSH_RATE_HZ));
     loop {
-        ticker.next().await;
+        Timer::after(Duration::from_hz(PUSH_RATE_HZ)).await;
         if let Some(frame) = LED_FRAME_SIGNAL.try_take() {
             push_frame(&mut py, frame.as_u16_slice()).await;
         }

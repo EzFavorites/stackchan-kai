@@ -10,7 +10,7 @@
 //! tap / hold / swipe detection on top.
 
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
-use embassy_time::{Delay, Duration, Ticker, Timer};
+use embassy_time::{Delay, Duration, Timer};
 use embedded_hal_async::i2c::I2c as AsyncI2c;
 use si12t::{Intensity, Si12t};
 use stackchan_core::BodyTouch;
@@ -52,7 +52,6 @@ pub async fn run_body_touch_loop<I: AsyncI2c>(bus: I) -> ! {
     }
     Timer::after_millis(POST_INIT_SETTLE_MS).await;
 
-    let mut ticker = Ticker::every(Duration::from_millis(POLL_PERIOD_MS));
     loop {
         match chip.read_touch().await {
             Ok(touch) => {
@@ -74,7 +73,7 @@ pub async fn run_body_touch_loop<I: AsyncI2c>(bus: I) -> ! {
             }
             Err(e) => defmt::warn!("Si12T: read_touch failed: {}", defmt::Debug2Format(&e),),
         }
-        ticker.next().await;
+        Timer::after(Duration::from_millis(POLL_PERIOD_MS)).await;
     }
 }
 

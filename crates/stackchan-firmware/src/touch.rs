@@ -24,7 +24,7 @@
 //! acceptable.
 
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
-use embassy_time::{Duration, Ticker};
+use embassy_time::{Duration, Timer};
 use embedded_hal_async::i2c::I2c as AsyncI2c;
 use ft6336u::{Ft6336u, VENDOR_ID_FOCALTECH};
 
@@ -85,7 +85,6 @@ pub async fn run_touch_loop<I: AsyncI2c>(mut touch: Ft6336u<I>) -> ! {
         POLL_PERIOD_MS,
     );
 
-    let mut ticker = Ticker::every(Duration::from_millis(POLL_PERIOD_MS));
     let mut previous_fingers: u8 = 0;
     loop {
         match touch.read_touch().await {
@@ -116,6 +115,6 @@ pub async fn run_touch_loop<I: AsyncI2c>(mut touch: Ft6336u<I>) -> ! {
                 previous_fingers = 0;
             }
         }
-        ticker.next().await;
+        Timer::after(Duration::from_millis(POLL_PERIOD_MS)).await;
     }
 }

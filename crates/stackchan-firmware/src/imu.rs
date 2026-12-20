@@ -22,7 +22,7 @@
 
 use bmi270::{Bmi270, Measurement};
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
-use embassy_time::{Delay, Duration, Ticker};
+use embassy_time::{Delay, Duration, Timer};
 use embedded_hal_async::i2c::I2c as AsyncI2c;
 
 /// Latest IMU measurement: IMU task → render task.
@@ -102,9 +102,13 @@ pub async fn run_imu_loop<I: AsyncI2c>(bus: I) -> ! {
         POLL_PERIOD_MS,
     );
 
-    let mut ticker = Ticker::every(Duration::from_millis(POLL_PERIOD_MS));
+    let mut perf_n: u32 = 0;
+    let mut perf_us: u64 = 0;
+    let mut perf_max_us: u64 = 0;
+    let mut perf_period_t0 = embassy_time::Instant::now();
     loop {
         crate::watchdog::IMU.beat();
+        let t0 = embassy_time::Instant::now();
         match imu.read_measurement().await {
             Ok(m) => {
                 crate::net::snapshot::update_imu(m.accel_g, m.gyro_dps);
@@ -112,7 +116,26 @@ pub async fn run_imu_loop<I: AsyncI2c>(bus: I) -> ! {
             }
             Err(e) => defmt::warn!("BMI270: read failed: {}", defmt::Debug2Format(&e)),
         }
-        ticker.next().await;
+        let dt = t0.elapsed().as_micros();
+        perf_n += 1;
+        perf_us += dt;
+        if dt > perf_max_us {
+            perf_max_us = dt;
+        }
+        if perf_n >= 50 {
+            defmt::info!(
+                "imu: perf n={=u32} period_ms_avg={=u64} read_us_avg={=u64} read_max_us={=u64}",
+                perf_n,
+                perf_period_t0.elapsed().as_millis() / u64::from(perf_n),
+                perf_us / u64::from(perf_n),
+                perf_max_us,
+            );
+            perf_n = 0;
+            perf_us = 0;
+            perf_max_us = 0;
+            perf_period_t0 = embassy_time::Instant::now();
+        }
+        Timer::after(Duration::from_millis(POLL_PERIOD_MS)).await;
     }
 }
 

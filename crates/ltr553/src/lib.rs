@@ -54,8 +54,16 @@ const REG_ALS_PS_STATUS: u8 = 0x8C;
 /// the 11-bit PS value; bit 15 of the MSB is a saturation flag.
 const REG_PS_DATA_START: u8 = 0x8D;
 
-/// `ALS_CONTR` value: bit 1 = `ALS_MODE = active`, gain = 1× (default).
-const ALS_CONTR_ACTIVE_1X: u8 = 0b0000_0010;
+/// `ALS_CONTR` value: bit 0 = `ALS_MODE = active`, gain bits 4:2 = `000`
+/// (1×), bit 1 = `ALS_SW_RESET` left clear.
+///
+/// Bit layout per LTR-553ALS-WA datasheet (register 0x80):
+/// `[4:2]` ALS Gain, `[1]` SW Reset, `[0]` ALS Mode. Lite-On's own
+/// pseudo-code for "Enable ALS, Gain X1" writes `0x01` to 0x80 (with
+/// Gain X2/X4/X8/X48/X96 = `0x05/0x09/0x0D/0x19/0x1D`). Writing bit 1
+/// instead (`0x02`) asserts the software-reset bit and leaves ALS in
+/// stand-by, so the data registers stay at their 0x0000 reset value.
+const ALS_CONTR_ACTIVE_1X: u8 = 0b0000_0001;
 /// `PS_CONTR` value: bits 1-0 = `PS_MODE = active` (`0b11`), default
 /// gain.
 const PS_CONTR_ACTIVE: u8 = 0b0000_0011;
@@ -453,6 +461,19 @@ mod tests {
     }
 
     #[test]
+    fn als_contr_enables_als_without_asserting_sw_reset() {
+        // Pin the datasheet bit layout of ALS_CONTR (0x80):
+        //   bit 0 = ALS_MODE (1 = active), bit 1 = SW reset (must be 0),
+        //   bits 4:2 = gain (000 = 1x).
+        // The original constant was 0x02 (SW reset bit) which left the
+        // ALS in stand-by and made every ambient reading 0.
+        assert_eq!(ALS_CONTR_ACTIVE_1X, 0x01);
+        assert_eq!(ALS_CONTR_ACTIVE_1X & 0x01, 0x01, "ALS_MODE must be set");
+        assert_eq!(ALS_CONTR_ACTIVE_1X & 0x02, 0x00, "SW reset must stay clear");
+        assert_eq!((ALS_CONTR_ACTIVE_1X >> 2) & 0x07, 0x00, "gain must be 1x");
+    }
+
+    #[test]
     fn init_validates_part_id_then_configures_als_and_ps() {
         let harness = Harness::new();
         harness.queue_read(vec![0x9A]); // valid LTR-553, rev nibble A
@@ -462,7 +483,7 @@ mod tests {
 
         let expected = vec![
             Event::WriteRead(ADDRESS, REG_PART_ID, 1),
-            Event::Write(ADDRESS, REG_ALS_CONTR, ALS_CONTR_ACTIVE_1X),
+            Event::Write(ADDRESS, REG_ALS_CONTR, 0x01),
             Event::Write(ADDRESS, REG_PS_CONTR, PS_CONTR_ACTIVE),
         ];
         assert_eq!(harness.events(), expected);

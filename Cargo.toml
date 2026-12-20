@@ -54,6 +54,13 @@ default-members = [
 # ESP32-S3's 4 MiB flash-mmap window). See `crates/esp_sr_sys/README.md`.
 [patch.crates-io]
 esp_sr_sys = { path = "crates/esp_sr_sys" }
+# Local vendored copy of `esp-hal 1.0.0` carrying the `RxCircularState`
+# fix in `src/dma/mod.rs`: `update()` recomputes pending bytes from the
+# consumer cursor instead of incrementally accumulating into `available`
+# (which overflowed / wedged the transfer on ring wrap), and `pop()`
+# supports partial drains so the I²S RX ring can recover instead of
+# latching `DmaError::Late` forever. See `crates/esp-hal/README.md`.
+esp-hal = { path = "crates/esp-hal" }
 [workspace.package]
 # Per-crate `version` is declared literally in each member crate's
 # Cargo.toml — not via `version.workspace = true` — because

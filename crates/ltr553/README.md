@@ -33,7 +33,7 @@ complete driver.
 
 | Reg    | Name            | Access | Purpose                                                   |
 |--------|-----------------|--------|-----------------------------------------------------------|
-| `0x80` | `ALS_CONTR`     | W      | ALS mode + gain; driver writes `0x02` (active, 1× gain)   |
+| `0x80` | `ALS_CONTR`     | W      | `[4:2]` gain, `[1]` SW reset, `[0]` ALS mode; driver writes `0x01` (active, 1× gain, no reset) |
 | `0x81` | `PS_CONTR`      | W      | PS mode + gain; driver writes `0x03` (active)             |
 | `0x86` | `PART_ID`       | R      | Upper nibble `0x9` for LTR-553 family                     |
 | `0x88–0x8B` | `ALS_DATA`  | R      | 4-byte burst: `CH1_LSB, CH1_MSB, CH0_LSB, CH0_MSB`        |

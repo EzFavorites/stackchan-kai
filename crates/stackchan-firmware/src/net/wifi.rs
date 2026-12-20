@@ -143,6 +143,8 @@ pub async fn wifi_task(
             continue;
         }
         if !started {
+            let heap_free_before =
+                esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::Internal.into());
             if let Err(e) = controller.start_async().await {
                 defmt::error!(
                     "wifi: start_async failed ({}); parking",
@@ -150,6 +152,13 @@ pub async fn wifi_task(
                 );
                 park_forever().await;
             }
+            let heap_free_after =
+                esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::Internal.into());
+            defmt::info!(
+                "wifi: heap internal free before/after start_async={=usize}/{=usize}",
+                heap_free_before,
+                heap_free_after,
+            );
             started = true;
         }
 

@@ -27,7 +27,7 @@
 //! glitches log at `warn` and skip the tick.
 
 use axp2101::Axp2101;
-use embassy_time::{Duration, Instant, Ticker, Timer};
+use embassy_time::{Duration, Instant, Timer};
 use embedded_hal_async::i2c::I2c as AsyncI2c;
 
 use crate::camera::CAMERA_MODE_SIGNAL;
@@ -65,7 +65,6 @@ pub async fn run_button_loop<I: AsyncI2c>(bus: I) -> ! {
 
     let mut press_started: Option<Instant> = None;
     let mut long_press_fired = false;
-    let mut ticker = Ticker::every(Duration::from_millis(POLL_PERIOD_MS));
 
     loop {
         match pmic.take_power_key_edges().await {
@@ -121,7 +120,7 @@ pub async fn run_button_loop<I: AsyncI2c>(bus: I) -> ! {
                 defmt::Debug2Format(&e),
             ),
         }
-        ticker.next().await;
+        Timer::after(Duration::from_millis(POLL_PERIOD_MS)).await;
     }
 }
 

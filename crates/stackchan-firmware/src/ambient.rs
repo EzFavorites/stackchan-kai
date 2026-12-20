@@ -16,7 +16,7 @@
 //! the render stack.
 
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
-use embassy_time::{Duration, Ticker, Timer};
+use embassy_time::{Duration, Timer};
 use embedded_hal_async::i2c::I2c as AsyncI2c;
 use ltr553::Ltr553;
 
@@ -47,7 +47,6 @@ pub async fn run_ambient_loop<I: AsyncI2c>(bus: I) -> ! {
         POLL_PERIOD_MS,
     );
 
-    let mut ticker = Ticker::every(Duration::from_millis(POLL_PERIOD_MS));
     loop {
         crate::watchdog::AMBIENT.beat();
         match als.read_ambient().await {
@@ -63,7 +62,7 @@ pub async fn run_ambient_loop<I: AsyncI2c>(bus: I) -> ! {
             }
             Err(e) => defmt::warn!("LTR-553: read failed: {}", defmt::Debug2Format(&e),),
         }
-        ticker.next().await;
+        Timer::after(Duration::from_millis(POLL_PERIOD_MS)).await;
     }
 }
 

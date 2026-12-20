@@ -321,10 +321,6 @@ pub async fn agent_sidecar_task(
         );
         park_forever().await;
     };
-    let Ok(mut subscriber) = AUDIO_FRAME_PUBSUB.subscriber() else {
-        defmt::error!("agent-sidecar: subscriber slot exhausted; idle");
-        park_forever().await;
-    };
     let Some(mut link) = WIFI_LINK_WATCH.receiver() else {
         defmt::error!("agent-sidecar: WIFI_LINK_WATCH receiver slot exhausted; idle");
         park_forever().await;
@@ -358,7 +354,7 @@ pub async fn agent_sidecar_task(
     loop {
         let requested_ms = PTT_TRIGGER.wait().await;
         let duration_ms = clamped_capture_ms(requested_ms);
-        let pcm = capture_window(&mut subscriber, duration_ms).await;
+        let pcm = capture_window(duration_ms).await;
 
         // Bail out if Wi-Fi vanished between trigger and now —
         // posting to a dead link would burn the request timeout
@@ -478,24 +474,21 @@ fn clamped_capture_ms(requested_ms: u32) -> u32 {
     clamped
 }
 
-/// Drain the pubsub backlog and accumulate `duration_ms` worth of
-/// audio frames into a fresh `Vec<i16>`. Pre-trigger frames are
-/// discarded so capture starts at the trigger edge — without this,
-/// up to 160 ms of pre-press chair-scraping would prepend to the
-/// upload.
-async fn capture_window(
-    subscriber: &mut embassy_sync::pubsub::Subscriber<
-        '_,
-        CriticalSectionRawMutex,
-        crate::audio::AudioFrame,
-        { crate::audio::AUDIO_FRAME_PUBSUB_DEPTH },
-        { crate::audio::AUDIO_FRAME_MAX_SUBSCRIBERS },
-        { crate::audio::AUDIO_FRAME_MAX_PUBLISHERS },
-    >,
-    duration_ms: u32,
-) -> Vec<i16> {
-    while subscriber.try_next_message().is_some() {}
-
+/// Subscribe on demand, accumulate `duration_ms` worth of audio
+/// frames into a fresh `Vec<i16>`, then drop the subscriber.
+///
+/// The audio channel publishes with backpressure: every registered
+/// subscriber must drain continuously or the producer stalls. This
+/// task is idle between PTT triggers, so it must not hold a
+/// subscriber across conversations — it registers at the trigger
+/// edge (which also discards pre-trigger audio: a fresh subscriber
+/// starts at the next published frame) and drops it when
+/// [`capture_window`] returns.
+async fn capture_window(duration_ms: u32) -> Vec<i16> {
+    let Ok(mut subscriber) = AUDIO_FRAME_PUBSUB.subscriber() else {
+        defmt::error!("agent-sidecar: subscriber slot exhausted; returning empty capture");
+        return Vec::new();
+    };
     let n_frames = usize::try_from(u64::from(duration_ms) / FRAME_MS)
         .unwrap_or(usize::MAX)
         .max(1);
