@@ -696,3 +696,23 @@ tmux kill-session -t scfmr
   - IMU 的 `Instance` 通过 `InitMachine::into_bmi270()` 保持同一驱动对象，重试不重新分配。
 - **门禁**：`cargo test -p bmi270`（19 + doctest）通过；`cargo test --workspace --exclude stackchan-firmware --all-features` 全套通过；固件 `cargo +esp clippy --release -- -D warnings` 通过（仅既有依赖 crate unknown-lint 警告）；改动文件 `rustfmt --edition 2024 --check` 干净。
 - **明日上板验证清单**：USB 恢复后 `SCFMR_LOG=/tmp/scfmr-r11.log just fmr-agent` soak ≥100 s，核对：`tests/golden/boot.txt` 与 `just verify-boot`；`BMI270: init complete` 时间与 `imu: perf`；`watchdog`（imu/head/ambient/power）无告警；`render: perf`、`camera: perf`（`cascade_slice_max_us`/`frame_ms`）、`wake-word: consuming`（`wait_max_us`、`lagged=0`）、`read_pose timed out=0`、`PANIC/ERROR=0`；触摸/LED 渐亮、体感、环境光、电量、长按切相机模式回归；通过后清理全部临时埋点（`main.rs` heap/render perf、`camera.rs` perf、`wake_word.rs` heap/perf + `allow(too_many_lines)`、`wifi.rs` heap、`imu.rs` perf）再重烧默认日志复测。
+
+### 15.6 r12（2026-12-21 05:35）：睡眠/自播期 gate WakeNet、睡眠期相机停采、check-perf 门禁（未上板）
+
+- **前提**：r11 冻结在 `8752b50`（sensor_hub 重构）；本节改动单独提交为 r12，明天先烧 r11 验证，再烧 r12 对比（两者都未上板）。
+- **A1/B1：WakeNet 只听不说 gate（`crates/stackchan-firmware/src/wake_word.rs`）**
+  - 策略：`sleep::is_sleeping()` 时跳过检测（睡眠唤醒源是触摸/体感/按键/HTTP，唤醒词不是）；`AUDIO_TX_PLAYING` 时跳过检测并记 `tx_gate_until = now + TX_GATE_TAIL_MS (150 ms)`，尾窗内同样跳过（用户拍板：不做 barge-in）。
+  - 关键约束：门控期间**仍然消费 `AUDIO_FRAME_PUBSUB` 的每一帧**，否则 `publish_waiting` 背压会卡住音频生产；新增 `AlignedFramer::reset()`（`filled = 0`）丢弃残留半块，保证门控前后音频不拼成一个 32 ms chunk。
+  - 探针：`wake-word: consuming` 行末追加 `gated={=u32}`（每 100 帧窗口内被门控的帧数）；门控窗口 `chunks=0`、`detect_*=0`。
+  - 预期：播放/睡眠期间 core-1 释放 ~40% detect 负载，避免自播报/环境人声误唤醒；需验证播放结束后 150 ms 内恢复检测、`lagged=0`。
+- **A2：睡眠期相机停采（`crates/stackchan-firmware/src/camera.rs`）**
+  - 主循环顶部 `sleep::is_sleeping()` 时：取消 `pending_cascade`（`into_parts` 归还 `cascade_scratch`）、`last_face = None`、`cascade_phase = 0`，打印 `camera: sleep — capture parked`，然后每 50 ms 轮询睡眠状态；期间不再 `receive`/DMA 重挂，无 tracker、cascade、preview 拷贝与 `CAMERA_TRACKING_SIGNAL` 发布。
+  - 唤醒：打印 `camera: wake — resuming capture`，重置 `last_step_at` 与全部 `perf_*` / `perf_frame_t0`（不把整段睡眠计入 `frame_ms` 或 tracker `dt_ms`），下一轮重新 `receive` 取新帧。唤醒延迟 ≈ render 33 ms 镜像 `sleep::pump` + 50 ms 轮询 + 1 帧 ≈ ≤120 ms。
+  - 状态缓存由 render 每 33 ms `sleep::pump()` 更新；进入睡眠时若正在等帧，最多再多处理 1 帧（≤33 ms）后停泊。
+- **A5：`scripts/check-perf.sh` + `just verify-perf`**
+  - 输入 `${SCFMR_LOG:-/tmp/scfmr.log}` 或位置参数路径，供 r11/r12 soak 日志离线复检。
+  - 恒真不变量：`wake-word: lagged`=0、无 `PANIC/panicked`、`read_pose timed out`/`response error`/`MalformedResponse`=0、`watchdog: channel`=0。
+  - 探针窗口（探针行不存在时标注 skipped，不失败）：wake `detect_us_avg≤20 ms` / `wait_max_us≤60 ms` / 非门控窗口 `msgs≥95` 且 `chunks≥55`；render `draw≤20 ms` / `blit≤70 ms` / `loop≤120 ms`；camera `tracker≤20 ms` / `frame_ms≤250` / `cascade_slice_max_us≤10 ms`（`cascade_n>0` 必须 `cascade_slices>0`）；imu `period_ms_avg≤15 ms` / `read_max_us≤4 ms`。阈值均可用环境变量覆盖（`MAX_DRAW_US=` 等）。
+  - 自测：r8 日志按预期 FAIL（watchdog×21、`wait_max_us=555 ms`、`draw=36 ms`、`blit=78 ms`、`loop=134 ms`）；合成通过日志 PASS；r9/r8 缺 `cascade_slice_max_us`/`imu: perf` 时正确 skipped。
+- **门禁**：`cargo +esp clippy --release -- -D warnings` 通过；`just build-firmware` 成功；`cargo test --workspace --exclude stackchan-firmware --all-features` 全通过（65 个 test binary）。
+- **明日验证补充项（在 §15.5 清单之上）**：r12 日志中核对 `camera: sleep/wake`、`wake-word` 的 `gated` 字段；用 `POST /sleep`+触摸唤醒实测睡眠/唤醒；播放 TTS/提示音时确认不自唤醒且播放结束后可再唤醒；`just verify-perf` 对 r11/r12 日志的通过情况。
