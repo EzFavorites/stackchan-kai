@@ -22,6 +22,9 @@
 //! None — the list lives in RAM and resets on reboot. Reminders are
 //! short-horizon by definition (5-day cap); the operator-tooling
 //! cost of re-arming after a reboot is acceptable.
+//!
+//! `Speak` actions inherit `behavior.speech_locale` (captured at spawn) since
+//! the reminder wire format carries only a [`PhraseId`], not a locale.
 
 use alloc::sync::Arc;
 use core::cell::RefCell;
@@ -192,7 +195,7 @@ fn drain_due(now: Instant) -> Vec<Reminder, MAX_REMINDERS> {
 /// pacing for the consumers downstream, not a correctness requirement
 /// of the control-plane signals themselves.
 #[embassy_executor::task]
-pub async fn reminders_task() {
+pub async fn reminders_task(locale: Locale) {
     defmt::info!(
         "reminders: dispatcher up (cap={=usize}, horizon={=u64}s)",
         MAX_REMINDERS,
@@ -212,7 +215,7 @@ pub async fn reminders_task() {
                     );
                     enqueue_remote_command(RemoteCommand::Speak {
                         phrase,
-                        locale: Locale::En,
+                        locale,
                         priority: Priority::Normal,
                     });
                 }

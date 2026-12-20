@@ -1552,11 +1552,21 @@ async fn main(spawner: Spawner) -> ! {
         defmt::panic!("spawn(wake_word_task) failed: {}", defmt::Debug2Format(&e));
     }
 
+    // Spoken locale for firmware-initiated speech (chime / reminders /
+    // desktop-permission chirps). Empty `behavior.speech_locale` resolves
+    // to the variant default (English) — same `from_wire_str` +
+    // `unwrap_or_default` pattern the appearance config uses above.
+    // Operator-driven `POST /speak` / BLE commands carry their own locale
+    // and are unaffected. Captured at spawn; changes need a reboot.
+    let speech_locale = stackchan_core::Locale::from_wire_str(&net_config.behavior.speech_locale)
+        .unwrap_or_default();
+
     // Hourly chime — opt-in via `behavior.hourly_chime_enabled`. The
     // task exits early when disabled, so the spawn is unconditional.
     if let Err(e) = spawner.spawn(stackchan_firmware::chime::chime_task(
         board_io.i2c_bus,
         net_config.behavior.hourly_chime_enabled,
+        speech_locale,
     )) {
         defmt::panic!("spawn(chime_task) failed: {}", defmt::Debug2Format(&e));
     }
@@ -1578,7 +1588,7 @@ async fn main(spawner: Spawner) -> ! {
     // them through `REMOTE_COMMAND_QUEUE` for the speak path. The
     // queue is empty at boot so the task is a low-cost noop until an
     // operator schedules one via MCP `create_reminder`.
-    if let Err(e) = spawner.spawn(stackchan_firmware::reminders::reminders_task()) {
+    if let Err(e) = spawner.spawn(stackchan_firmware::reminders::reminders_task(speech_locale)) {
         defmt::panic!("spawn(reminders_task) failed: {}", defmt::Debug2Format(&e));
     }
 
@@ -1672,7 +1682,8 @@ async fn main(spawner: Spawner) -> ! {
         );
     }
 
-    if let Err(e) = spawner.spawn(stackchan_firmware::desktop_permission::desktop_permission_task())
+    if let Err(e) = spawner
+        .spawn(stackchan_firmware::desktop_permission::desktop_permission_task(speech_locale))
     {
         defmt::panic!(
             "spawn(desktop_permission_task) failed: {}",

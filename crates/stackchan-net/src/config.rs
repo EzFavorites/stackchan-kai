@@ -375,6 +375,11 @@ impl Default for EspNowConfig {
 /// `PUT /settings` or editing `STACKCHAN.RON` directly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "parse", derive(Serialize, Deserialize))]
+// Every field has a documented default, so a partial `behavior: (...)`
+// block (e.g. one that only pins `speech_locale`) round-trips without
+// demanding the operator spell out all flags — same pattern as the
+// parent `Config.behavior` field.
+#[cfg_attr(feature = "parse", serde(default))]
 #[allow(
     clippy::struct_excessive_bools,
     reason = "each flag gates a distinct opt-in behavior; consolidating into bitflags \
@@ -518,6 +523,19 @@ pub struct BehaviorConfig {
     /// valid wire value; the engine rejects unknown IDs at synthesis
     /// time, so there's no config-side range gate.
     pub voicevox_speaker_id: u16,
+    /// Spoken locale (`"en"` / `"ja"` / `"zh"`) for firmware-initiated
+    /// speech that has no operator-supplied locale — the hourly chime,
+    /// reminder dispatcher, and desktop-permission chirps. Empty (the
+    /// default) resolves to `Locale::default()` (English), preserving
+    /// the pre-config behaviour. A non-empty value is validated via
+    /// `stackchan_core::Locale::from_wire_str`; a typo is rejected on
+    /// `PUT /settings` / disk load instead of silently falling back.
+    ///
+    /// This does not affect operator-driven `POST /speak` / BLE speak
+    /// commands — those carry their own `locale` field on the wire.
+    /// Changes take effect on the next reboot (the three tasks capture
+    /// the locale at spawn).
+    pub speech_locale: String,
 }
 
 impl Default for BehaviorConfig {
@@ -538,6 +556,7 @@ impl Default for BehaviorConfig {
             persona_name: String::new(),
             voicevox_url: String::new(),
             voicevox_speaker_id: DEFAULT_VOICEVOX_SPEAKER_ID,
+            speech_locale: String::new(),
         }
     }
 }
@@ -750,6 +769,7 @@ pub fn validate(config: &Config) -> Result<(), ConfigError> {
     }
     validate_agent_sidecar_token(&config.behavior.agent_sidecar_token)?;
     validate_persona_name(&config.behavior.persona_name)?;
+    validate_speech_locale(&config.behavior.speech_locale)?;
     validate_appearance(&config.appearance)?;
     Ok(())
 }
@@ -862,6 +882,21 @@ fn validate_persona_name(name: &str) -> Result<(), ConfigError> {
         || name.contains("..")
     {
         return Err(ConfigError::PersonaNameInvalidChars);
+    }
+    Ok(())
+}
+
+/// Reject a non-empty `behavior.speech_locale` that isn't a known
+/// `stackchan-core` `Locale` wire name.
+///
+/// Empty short-circuits — that's the "not pinned" marker the firmware
+/// resolves to `Locale::default()` (English). A non-empty unknown
+/// string would otherwise fall back silently at boot, hiding the
+/// operator's typo; rejecting at validation surfaces it on the
+/// `PUT /settings` write or disk load instead.
+fn validate_speech_locale(locale: &str) -> Result<(), ConfigError> {
+    if !locale.is_empty() && stackchan_core::Locale::from_wire_str(locale).is_none() {
+        return Err(ConfigError::InvalidSpeechLocale(locale.to_string()));
     }
     Ok(())
 }
@@ -1336,6 +1371,41 @@ mod tests {
         c.behavior.voicevox_url = "http://192.168.1.50:50021".to_string();
         c.behavior.voicevox_speaker_id = 3;
         assert!(validate(&c).is_ok());
+    }
+
+    #[test]
+    fn default_behavior_has_empty_speech_locale() {
+        let c = Config::default();
+        assert!(
+            c.behavior.speech_locale.is_empty(),
+            "empty = resolve to Locale::default() (En) at boot"
+        );
+    }
+
+    #[test]
+    fn validate_accepts_known_speech_locales() {
+        let mut c = Config::default();
+        c.wifi.ssid = "x".to_string();
+        for wire in ["", "en", "ja", "zh"] {
+            c.behavior.speech_locale = wire.to_string();
+            assert!(validate(&c).is_ok(), "rejected known locale `{wire}`");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_unknown_speech_locale() {
+        let mut c = Config::default();
+        c.wifi.ssid = "x".to_string();
+        for wire in ["EN", "mandarin", " zh"] {
+            c.behavior.speech_locale = wire.to_string();
+            assert!(
+                matches!(
+                    validate(&c),
+                    Err(ConfigError::InvalidSpeechLocale(ref v)) if v == wire
+                ),
+                "expected InvalidSpeechLocale(\"{wire}\") for `{wire}`"
+            );
+        }
     }
 
     #[test]

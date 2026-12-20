@@ -25,4 +25,7 @@
         palette: "dark",
         face_geometry: "chibi",
     ),
+    behavior: (
+        speech_locale: "zh",
+    ),
 )

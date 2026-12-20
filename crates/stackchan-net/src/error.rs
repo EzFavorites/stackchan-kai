@@ -189,6 +189,13 @@ pub enum ConfigError {
     #[error("{0} contains the redaction sentinel \"***\" on disk — supply the real value")]
     RedactionSentinelOnDisk(&'static str),
 
+    /// `behavior.speech_locale` was non-empty but didn't parse via
+    /// `stackchan_core::Locale::from_wire_str`. Empty is the documented
+    /// "use the default (English)" marker; a non-empty unknown value
+    /// would otherwise silently fall back at boot, hiding the typo.
+    #[error("behavior.speech_locale is not a known locale: {0:?}")]
+    InvalidSpeechLocale(String),
+
     /// `appearance.palette` was non-empty but didn't parse via
     /// `stackchan_core::Palette::from_wire_str`. The boot config pins a
     /// default look by wire name (`"default"`, `"dark"`, `"cute"`,

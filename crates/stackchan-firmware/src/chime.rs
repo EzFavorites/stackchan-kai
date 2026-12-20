@@ -12,6 +12,11 @@
 //!    via [`crate::net::http::REMOTE_COMMAND_QUEUE`] if we landed
 //!    inside the per-hour acceptance window.
 //!
+//! The chirp's `locale` comes from `behavior.speech_locale` (captured
+//! at spawn). Non-verbal chirps ignore it in the baked backend today;
+//! threading it through keeps firmware-initiated speech consistent
+//! when chirps migrate to verbal `PhraseId` variants.
+//!
 //! ## Why poll instead of an absolute timer
 //!
 //! `embassy_time::Timer::at` can't reach across an SNTP-driven wall
@@ -49,7 +54,7 @@ const MIN_TRUSTED_YEAR: u16 = 2025;
 /// I²C handle the SNTP / wallclock task uses too — the chime task
 /// only reads, never writes the RTC.
 #[embassy_executor::task]
-pub async fn chime_task(i2c_bus: &'static SharedI2cBus, enabled: bool) {
+pub async fn chime_task(i2c_bus: &'static SharedI2cBus, enabled: bool, locale: Locale) {
     if !enabled {
         defmt::info!("chime: disabled in config — task exiting");
         return;
@@ -94,7 +99,7 @@ pub async fn chime_task(i2c_bus: &'static SharedI2cBus, enabled: bool) {
         defmt::info!("chime: hour {=u8:02}:00 — emitting WakeChirp", post.hours);
         enqueue_remote_command(RemoteCommand::Speak {
             phrase: PhraseId::WakeChirp,
-            locale: Locale::En,
+            locale,
             priority: Priority::Normal,
         });
         // Avoid a double-fire if we land slightly before :00:00 and

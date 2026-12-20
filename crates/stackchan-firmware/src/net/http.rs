@@ -782,6 +782,8 @@ async fn handle_get_settings_backup(socket: &mut TcpSocket<'_>) -> Result<(), Ht
 /// - `behavior.follower_leader_hostname` (follower task arg at spawn)
 /// - `behavior.voicevox_url` / `voicevox_speaker_id` (`VoiceVox`
 ///   synthesis task args at spawn)
+/// - `behavior.speech_locale` (chime / reminders / desktop-permission
+///   tasks capture the locale at spawn)
 ///
 /// Future work that wants any of these to apply live needs both a
 /// signal channel from this handler AND a snapshot re-read in the
@@ -814,6 +816,7 @@ fn requires_reboot(prev: &stackchan_net::Config, new: &stackchan_net::Config) ->
         || b_prev.persona_name != b_new.persona_name
         || b_prev.voicevox_url != b_new.voicevox_url
         || b_prev.voicevox_speaker_id != b_new.voicevox_speaker_id
+        || b_prev.speech_locale != b_new.speech_locale
     {
         return true;
     }

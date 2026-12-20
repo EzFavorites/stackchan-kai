@@ -109,6 +109,36 @@ pub enum Locale {
     Zh,
 }
 
+impl Locale {
+    /// Lowercase wire name used in `STACKCHAN.RON` (`behavior.speech_locale`)
+    /// and the HTTP `locale` field.
+    ///
+    /// Mirrors [`crate::Emotion::wire_str`] / [`crate::Mood::wire_str`]:
+    /// lowercase, ASCII, stable across releases. A rename here is a
+    /// wire-format break for every persisted config and dashboard.
+    #[must_use]
+    pub const fn wire_str(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::Ja => "ja",
+            Self::Zh => "zh",
+        }
+    }
+
+    /// Inverse of [`Self::wire_str`]. Returns `None` on any string
+    /// that isn't a lowercase known locale — case-sensitive, matching
+    /// [`crate::Mood::from_wire_str`].
+    #[must_use]
+    pub fn from_wire_str(s: &str) -> Option<Self> {
+        match s {
+            "en" => Some(Self::En),
+            "ja" => Some(Self::Ja),
+            "zh" => Some(Self::Zh),
+            _ => None,
+        }
+    }
+}
+
 /// Vocal style override for an [`Utterance`]. Backend-specific in
 /// effect — baked clips ignore it; cloud / on-device synthesizers
 /// pass it through to the engine.
@@ -317,6 +347,31 @@ mod tests {
         assert_eq!(u.locale, Locale::Ja);
         assert_eq!(u.priority, Priority::Important);
         assert!(matches!(u.style, SpeechStyle::Vocal(VocalStyle::Cheerful)));
+    }
+
+    #[test]
+    fn locale_wire_str_round_trips_for_all_variants() {
+        for locale in [Locale::En, Locale::Ja, Locale::Zh] {
+            assert_eq!(Locale::from_wire_str(locale.wire_str()), Some(locale));
+        }
+    }
+
+    #[test]
+    fn locale_wire_strs_are_unique_and_lowercase() {
+        let mut seen = [""; 3];
+        for (idx, locale) in [Locale::En, Locale::Ja, Locale::Zh].into_iter().enumerate() {
+            let wire = locale.wire_str();
+            assert_eq!(wire, wire.to_ascii_lowercase());
+            assert!(!seen.contains(&wire), "duplicate locale wire_str `{wire}`");
+            seen[idx] = wire;
+        }
+    }
+
+    #[test]
+    fn locale_from_wire_str_rejects_unknown() {
+        assert_eq!(Locale::from_wire_str(""), None);
+        assert_eq!(Locale::from_wire_str("EN"), None); // case-sensitive
+        assert_eq!(Locale::from_wire_str("mandarin"), None);
     }
 
     #[test]

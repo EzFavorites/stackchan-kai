@@ -53,6 +53,9 @@ fn parses_full_fixture() {
             tilt_trim_deg: 47.5,
         }
     );
+    // A partial behavior block pins only speech_locale; serde(default)
+    // fills the rest. This is the RON path (host parse_ron / render_ron).
+    assert_eq!(cfg.behavior.speech_locale, "zh");
 }
 
 #[test]

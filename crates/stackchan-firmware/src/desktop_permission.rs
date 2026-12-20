@@ -101,7 +101,7 @@ impl ZoneEdge {
 /// Permission task. Spawns once at boot, runs for the firmware
 /// lifetime.
 #[embassy_executor::task]
-pub async fn desktop_permission_task() -> ! {
+pub async fn desktop_permission_task(locale: Locale) -> ! {
     let Ok(mut sub) = DESKTOP_INBOUND.subscriber() else {
         defmt::error!(
             "desktop_permission: DESKTOP_INBOUND subscriber slot exhausted; task parking forever"
@@ -112,7 +112,10 @@ pub async fn desktop_permission_task() -> ! {
     };
     defmt::info!("desktop_permission: armed (tap-twice on left=deny / right=approve)");
 
-    let mut state = State::default();
+    let mut state = State {
+        speech_locale: locale,
+        ..State::default()
+    };
     let mut ticker = Ticker::every(Duration::from_millis(POLL_PERIOD_MS));
 
     loop {
@@ -152,6 +155,10 @@ struct State {
     centre_edge: ZoneEdge,
     /// Press / release edge detector for the right zone (approve).
     right_edge: ZoneEdge,
+    /// Boot-time `behavior.speech_locale`, captured at spawn. Carried
+    /// here so the message / tick helper functions can stamp chirps
+    /// with it without threading an extra arg through every call.
+    speech_locale: Locale,
 }
 
 /// React to one inbound desktop message.
@@ -187,7 +194,8 @@ fn notify_new_prompt(
     state.prompt_arrived_at = Some(Instant::now());
     state.armed = None;
     sleep::wake_if_sleeping();
-    queue_phrase(PhraseId::PickupChirp);
+    let locale = state.speech_locale;
+    queue_phrase(PhraseId::PickupChirp, locale);
     toast::push(ToastLevel::Warn, "approve? tap-twice back", HalClock.now());
 }
 
@@ -308,7 +316,8 @@ fn commit(state: &mut State, zone: ArmedZone, now: Instant) {
         id: prompt_id.as_str().into(),
         decision,
     });
-    queue_phrase(chirp);
+    let locale = state.speech_locale;
+    queue_phrase(chirp, locale);
     state.last_decided = Some((prompt_id, now));
     state.active_prompt_id = None;
     state.prompt_arrived_at = None;
@@ -334,11 +343,12 @@ fn expire_stale(state: &mut State) {
 }
 
 /// Enqueue a non-verbal SFX through the same path the rest of the
-/// firmware uses for confirmation tones.
-fn queue_phrase(phrase: PhraseId) {
+/// firmware uses for confirmation tones. `locale` is the boot-time
+/// `behavior.speech_locale` captured by the task.
+fn queue_phrase(phrase: PhraseId, locale: Locale) {
     enqueue_remote_command(RemoteCommand::Speak {
         phrase,
-        locale: Locale::En,
+        locale,
         priority: Priority::Normal,
     });
 }

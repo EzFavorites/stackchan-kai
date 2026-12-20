@@ -192,6 +192,11 @@ pub fn render_ron_bare(config: &Config) -> Result<String, ConfigError> {
         "        voicevox_speaker_id: {},",
         config.behavior.voicevox_speaker_id
     );
+    push_field(
+        &mut out,
+        "        speech_locale",
+        &config.behavior.speech_locale,
+    );
     out.push_str("    ),\n");
 
     out.push_str("    head: (\n");
@@ -785,6 +790,7 @@ impl<'a> Parser<'a> {
         let mut persona_name: Option<String> = None;
         let mut voicevox_url: Option<String> = None;
         let mut voicevox_speaker_id: Option<u16> = None;
+        let mut speech_locale: Option<String> = None;
         loop {
             self.skip_ws_and_comments();
             if self.try_consume_char(')') {
@@ -897,6 +903,12 @@ impl<'a> Parser<'a> {
                     }
                     voicevox_speaker_id = Some(self.parse_u16()?);
                 }
+                "speech_locale" => {
+                    if speech_locale.is_some() {
+                        return Err(bare_err("duplicate behavior field", "speech_locale"));
+                    }
+                    speech_locale = Some(self.parse_string()?);
+                }
                 other => return Err(bare_err("unknown behavior field", other)),
             }
             self.skip_ws_and_comments();
@@ -920,6 +932,7 @@ impl<'a> Parser<'a> {
             persona_name: persona_name.unwrap_or_default(),
             voicevox_url: voicevox_url.unwrap_or_default(),
             voicevox_speaker_id: voicevox_speaker_id.unwrap_or(1),
+            speech_locale: speech_locale.unwrap_or_default(),
         })
     }
 

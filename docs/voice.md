@@ -124,6 +124,35 @@ firmware reflash, or a future mid-runtime swap) gets a clean
 slate for the new voice — the old voice's history stays
 addressable under its own bucket until TTL expires.
 
+## Spoken locale (baked phrases)
+
+The firmware ships baked PCM for three phrases (greeting,
+acknowledge-name, battery-low) in `en`, `ja`, and `zh`. Operator-driven
+`POST /speak` and BLE speak commands carry a per-request `locale`
+field; see [docs/http.md](http.md) for the wire format.
+
+Firmware-initiated speech has no request to carry a locale, so it
+uses `behavior.speech_locale` in `/sd/STACKCHAN.RON` (or `PUT
+/settings`):
+
+```ron
+behavior: (
+    speech_locale: "zh",   // "en" (default) | "ja" | "zh"
+),
+```
+
+Empty or omitted resolves to English. The setting is captured at
+boot by the hourly chime, reminder dispatcher, and desktop-permission
+task; changing it requires a reboot (`PUT /settings` reports
+`reboot_required: true`). Baked non-verbal chirps (wake / pickup /
+startle) ignore the locale today — it is threaded through now so
+those phrases speak the configured language once they migrate to
+verbal `PhraseId` variants.
+
+To change the *sidecar's* reply language instead, set the TTS
+provider's voice (e.g. `edge_voice=zh-CN-XiaoxiaoNeural` below) —
+that path is independent of `behavior.speech_locale`.
+
 ## Pick a TTS provider (optional)
 
 Without TTS configured, the sidecar still ships text + emotion and
