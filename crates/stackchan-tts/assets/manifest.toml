@@ -1,9 +1,9 @@
 # Verbal-phrase manifest.
 #
 # Source-of-truth text content per `PhraseId` × `Locale`. The
-# `just bake-tts` recipe reads this file, runs Piper for each entry,
-# and writes raw 16 kHz / 16-bit / mono PCM to
-# `crates/stackchan-tts/assets/<locale>/<phrase_id>.pcm`.
+# `just bake-tts` recipe reads this file and runs the engine mapped to
+# each locale (Piper for `en` / `ja`, Edge TTS for `zh` — see
+# `ENGINE_FOR` in `scripts/bake-tts.sh`), writing raw PCM per entry.
 #
 # Adding a phrase:
 # 1. Add a `PhraseId` variant in `crates/stackchan-core/src/voice.rs`.
@@ -15,11 +15,14 @@
 [greeting]
 en = "Hello, I'm Stack-chan."
 ja = "こんにちは、スタックチャンです。"
+zh = "你好，我是 Stack-chan。"
 
 [acknowledge_name]
 en = "Yes?"
 ja = "はい?"
+zh = "我在。"
 
 [battery_low]
 en = "Battery is low."
 ja = "バッテリーが少ないです。"
+zh = "电量不足，请充电。"

@@ -15,7 +15,7 @@ const PHRASES = [
   "battery_low",
 ] as const;
 
-const LOCALES = ["en", "ja"] as const;
+const LOCALES = ["en", "ja", "zh"] as const;
 
 export function Speak() {
   const [phrase, setPhrase] = createSignal<(typeof PHRASES)[number]>("greeting");
@@ -27,7 +27,9 @@ export function Speak() {
     setBusy(true);
     try {
       await postJson("/speak", { phrase: phrase(), locale: locale() });
-      showToast(t("toast.speak", { phrase: wireLabel("phrase", phrase()), locale: locale() }));
+      showToast(
+        t("toast.speak", { phrase: wireLabel("phrase", phrase()), locale: wireLabel("locale", locale()) }),
+      );
     } catch (e) {
       showToast((e as Error).message, true);
     } finally {
@@ -61,7 +63,7 @@ export function Speak() {
             <For each={LOCALES}>
               {(l) => (
                 <option value={l} selected={l === locale()}>
-                  {l}
+                  {wireLabel("locale", l)}
                 </option>
               )}
             </For>

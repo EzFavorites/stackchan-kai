@@ -105,6 +105,8 @@ pub enum Locale {
     En,
     /// Japanese.
     Ja,
+    /// Chinese (Mandarin).
+    Zh,
 }
 
 /// Vocal style override for an [`Utterance`]. Backend-specific in

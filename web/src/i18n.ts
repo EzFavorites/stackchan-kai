@@ -223,7 +223,7 @@ const EN: Record<string, string> = {
   "speak.locale": "Locale",
   "speak.button": "Speak",
   "speak.hint":
-    "Phrases bake into firmware as PCM clips. SFX chirps fall back to the same locale either way.",
+    "Phrases bake into firmware as PCM clips. SFX chirps fall back to the same clip in every locale.",
   "toast.speak": "speak {phrase} ({locale})",
 
   // Listen
@@ -538,7 +538,7 @@ const ZH: Record<string, string> = {
   "speak.phrase": "语料",
   "speak.locale": "语种",
   "speak.button": "播放",
-  "speak.hint": "语料以 PCM 片段预编译进固件。音效 chirp 两种语种都回退到同一份。",
+  "speak.hint": "语料以 PCM 片段预编译进固件。音效 chirp 在所有语种都回退到同一份。",
   "toast.speak": "播放 {phrase}（{locale}）",
 
   "listen.title": "聆听",
@@ -682,7 +682,7 @@ export function t(key: string, params?: Params): string {
 // through untranslated, so a firmware newer than this bundle still shows
 // its own names.
 
-type WireKind = "emotion" | "mood" | "geometry" | "palette" | "motion" | "phrase";
+type WireKind = "emotion" | "mood" | "geometry" | "palette" | "motion" | "phrase" | "locale";
 
 const WIRE_LABELS: Record<WireKind, Record<string, string>> = {
   emotion: {
@@ -735,6 +735,11 @@ const WIRE_LABELS: Record<WireKind, Record<string, string>> = {
     greeting: "问候",
     acknowledge_name: "回应称呼",
     battery_low: "电量低提示",
+  },
+  locale: {
+    en: "英语",
+    ja: "日语",
+    zh: "中文",
   },
 };
 

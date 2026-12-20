@@ -140,6 +140,7 @@ Set `tts_provider` in the sidecar's `.env`:
 | `espeak_ng` *(default)* | Install `espeak-ng` binary (`apt install espeak-ng` / `brew install espeak-ng`). No model file, no API key. | Robotic — intentionally so. The desk-toy aesthetic. | Free, local. |
 | `piper` | Install `piper` binary + download an ONNX voice model + JSON metadata. ~50 MB per voice. | Competent neural. The middle option — much clearer than espeak-ng without an API bill. | Free, local. |
 | `elevenlabs` | Set `ELEVENLABS_API_KEY` + (optionally) `elevenlabs_voice_id`. **Requires the Starter tier ($5/mo) or higher** — the free tier returns MP3 only, and the sidecar asks for raw PCM at 16 kHz so the firmware skips an MP3 decoder. | Human-grade. Indistinguishable from a recording. | Cloud API; per-character billing. |
+| `edge_tts` | Install `edge-tts` (`pip install edge-tts`) **and `ffmpeg`**. No API key, no model file — but the service only ever returns MP3, so ffmpeg decodes it, and every call needs internet access. | Human-grade Mandarin out of the box (`zh-CN-XiaoxiaoNeural`); ~400 voices across ~40 locales. | Free, cloud. |
 
 Example `.env`:
 
@@ -159,6 +160,10 @@ tts_provider=elevenlabs
 ELEVENLABS_API_KEY=sk_...
 elevenlabs_voice_id=21m00Tcm4TlvDq8ikWAM   # default: Rachel
 elevenlabs_model_id=eleven_turbo_v2_5      # default: latency-optimised
+
+# OR: edge_tts — cloud neural, Mandarin-friendly
+tts_provider=edge_tts
+edge_voice=zh-CN-XiaoxiaoNeural
 ```
 
 The sidecar refuses to start on misconfig — e.g. `tts_provider=piper`

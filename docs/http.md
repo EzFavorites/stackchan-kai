@@ -209,7 +209,7 @@ $ curl -X POST http://stackchan.local/speak \
 | Field   | Type   | Required | Notes                                                  |
 |---------|--------|----------|--------------------------------------------------------|
 | phrase  | string | yes      | Catalog entry — see vocabulary below                   |
-| locale  | string | no       | `"en"` (default) / `"ja"` — only meaningful for verbal phrases |
+| locale  | string | no       | `"en"` (default) / `"ja"` / `"zh"` — only meaningful for verbal phrases |
 
 **Phrase vocabulary** (matches [`stackchan_core::voice::PhraseId`]):
 
@@ -221,9 +221,9 @@ $ curl -X POST http://stackchan.local/speak \
 | `low_battery_chirp`             | SFX            | Two-pulse 2 kHz alert                            |
 | `camera_mode_entered_chirp`     | SFX            | Upward "doot-DEE"                                |
 | `camera_mode_exited_chirp`      | SFX            | Downward "DEE-doot"                              |
-| `greeting`                      | Verbal phrase  | en + ja PCM assets                               |
-| `acknowledge_name`              | Verbal phrase  | en + ja PCM assets                               |
-| `battery_low`                   | Verbal phrase  | en + ja PCM assets                               |
+| `greeting`                      | Verbal phrase  | en + ja + zh PCM assets                          |
+| `acknowledge_name`              | Verbal phrase  | en + ja + zh PCM assets                          |
+| `battery_low`                   | Verbal phrase  | en + ja + zh PCM assets                          |
 
 Fire-and-forget — the request returns `204 No Content` once the
 utterance is queued; playback completes asynchronously. Operator-

@@ -24,9 +24,10 @@ class Settings(BaseSettings):
     llm_provider: Literal["anthropic", "openai", "ollama"] = "anthropic"
     # `espeak_ng` is the zero-config default — ships in every Linux/
     # macOS distro and produces audible (if synthetic) output without
-    # an API key or model file. `piper` and `elevenlabs` are quality
-    # opt-ins; see docs/sidecar.md for the setup steps each needs.
-    tts_provider: Literal["espeak_ng", "piper", "elevenlabs"] = "espeak_ng"
+    # an API key or model file. `piper`, `elevenlabs`, and `edge_tts`
+    # are quality opt-ins; see docs/sidecar.md for the setup steps each
+    # needs.
+    tts_provider: Literal["espeak_ng", "piper", "elevenlabs", "edge_tts"] = "espeak_ng"
     ollama_host: str = "http://localhost:11434"
 
     stt_timeout_seconds: float = Field(default=10.0, gt=0.0)
@@ -60,6 +61,11 @@ class Settings(BaseSettings):
     # for non-English voices.
     elevenlabs_voice_id: str = "21m00Tcm4TlvDq8ikWAM"
     elevenlabs_model_id: str = "eleven_turbo_v2_5"
+    # Edge TTS voice name (`edge-tts --list-voices`). Mandarin by
+    # default — Edge is the engine that covers `zh`. No API key, but it
+    # needs internet access, and `ffmpeg` is required to decode its
+    # MP3-only output.
+    edge_voice: str = "zh-CN-XiaoxiaoNeural"
 
     bearer_token: str = Field(default="", alias="SIDECAR_BEARER_TOKEN")
     anthropic_api_key: str = Field(default="", alias="ANTHROPIC_API_KEY")

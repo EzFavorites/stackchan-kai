@@ -17,6 +17,7 @@ under this package. [`TTSError`] is the canonical failure type.
 
 from __future__ import annotations
 
+from .edge_tts import EdgeTTSProvider
 from .elevenlabs import ElevenLabsProvider
 from .errors import TTSError
 from .espeak import EspeakProvider
@@ -24,6 +25,7 @@ from .piper import PiperProvider
 from .protocol import TTSProvider, TTSResult
 
 __all__ = [
+    "EdgeTTSProvider",
     "ElevenLabsProvider",
     "EspeakProvider",
     "PiperProvider",

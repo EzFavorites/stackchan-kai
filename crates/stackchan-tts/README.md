@@ -78,7 +78,8 @@ backend renders them from a [`PhraseId`] variant match.
 **Verbal phrases** — raw 16 kHz / 16-bit / mono PCM committed under
 `assets/<locale>/<phrase_id>.pcm`. The source-of-truth text is in
 [`assets/manifest.toml`](assets/manifest.toml); `just bake-tts` regenerates
-the `.pcm` files via Piper. To add a phrase: add a [`PhraseId`]
+the `.pcm` files with the engine mapped to each locale (Piper for `en` /
+`ja`, Edge TTS for `zh`). To add a phrase: add a [`PhraseId`]
 variant, add a `render` arm to `BakedBackend`, add a `[<phrase_id>]`
 entry to the manifest with text per locale, run `just bake-tts`,
 commit the generated `.pcm`s.

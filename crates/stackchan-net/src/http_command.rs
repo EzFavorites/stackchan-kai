@@ -294,7 +294,7 @@ pub fn parse_face_target(body: &str) -> Result<RemoteCommand, JsonError> {
 /// Parse a `POST /speak` body into a [`RemoteCommand::Speak`].
 ///
 /// Required: `phrase` (string, lowercase `snake_case`). Optional:
-/// `locale` (string, `"en"` / `"ja"`, defaults to `"en"`).
+/// `locale` (string, `"en"` / `"ja"` / `"zh"`, defaults to `"en"`).
 ///
 /// Priority is not on the wire — the firmware fills
 /// [`Priority::Normal`] for every operator-driven request. Modifier-
@@ -1275,6 +1275,7 @@ fn parse_locale(scanner: &mut Scanner<'_>) -> Result<Locale, JsonError> {
     match raw {
         "en" => Ok(Locale::En),
         "ja" => Ok(Locale::Ja),
+        "zh" => Ok(Locale::Zh),
         _ => Err(JsonError::UnknownLocale),
     }
 }
@@ -1647,13 +1648,15 @@ mod tests {
 
     #[test]
     fn speak_accepts_explicit_locale() {
-        let body = r#"{"phrase":"greeting","locale":"ja"}"#;
-        match parse_speak(body).unwrap() {
-            RemoteCommand::Speak { phrase, locale, .. } => {
-                assert_eq!(phrase, PhraseId::Greeting);
-                assert_eq!(locale, Locale::Ja);
+        for (wire, expected) in [("ja", Locale::Ja), ("zh", Locale::Zh)] {
+            let body = format!(r#"{{"phrase":"greeting","locale":"{wire}"}}"#);
+            match parse_speak(&body).unwrap() {
+                RemoteCommand::Speak { phrase, locale, .. } => {
+                    assert_eq!(phrase, PhraseId::Greeting);
+                    assert_eq!(locale, expected, "for locale {wire}");
+                }
+                other => panic!("expected Speak, got {other:?}"),
             }
-            other => panic!("expected Speak, got {other:?}"),
         }
     }
 

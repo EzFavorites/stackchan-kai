@@ -57,6 +57,10 @@ def _build_tts(settings: Settings) -> TTSProvider:
             voice_id=settings.elevenlabs_voice_id,
             model_id=settings.elevenlabs_model_id,
         )
+    if settings.tts_provider == "edge_tts":
+        from .tts import EdgeTTSProvider
+
+        return EdgeTTSProvider(voice=settings.edge_voice)
     from .tts import EspeakProvider
 
     return EspeakProvider(voice=settings.espeak_voice, wpm=settings.espeak_wpm)

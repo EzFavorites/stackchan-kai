@@ -92,6 +92,8 @@ pub const EMOTION_ANGRY: u8 = 5;
 pub const LOCALE_EN: u8 = 0;
 /// Wire byte for [`Locale::Ja`].
 pub const LOCALE_JA: u8 = 1;
+/// Wire byte for [`Locale::Zh`].
+pub const LOCALE_ZH: u8 = 2;
 
 /// Wire byte for [`PhraseId::WakeChirp`].
 pub const PHRASE_WAKE_CHIRP: u8 = 0;
@@ -374,6 +376,7 @@ const fn decode_locale_byte(b: u8) -> Result<Locale, BleError> {
     match b {
         LOCALE_EN => Ok(Locale::En),
         LOCALE_JA => Ok(Locale::Ja),
+        LOCALE_ZH => Ok(Locale::Zh),
         other => Err(BleError::UnknownLocale(other)),
     }
 }
@@ -683,7 +686,11 @@ mod tests {
 
     #[test]
     fn speak_round_trips_every_locale() {
-        for (variant, byte) in [(Locale::En, LOCALE_EN), (Locale::Ja, LOCALE_JA)] {
+        for (variant, byte) in [
+            (Locale::En, LOCALE_EN),
+            (Locale::Ja, LOCALE_JA),
+            (Locale::Zh, LOCALE_ZH),
+        ] {
             match decode_speak(&[PHRASE_GREETING, byte]).unwrap() {
                 RemoteCommand::Speak { locale, .. } => assert_eq!(locale, variant),
                 other => panic!("expected Speak, got {other:?}"),

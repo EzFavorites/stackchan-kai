@@ -242,6 +242,9 @@ const fn pcm_for(locale: Locale, phrase: PhraseId) -> Option<&'static [u8]> {
         (Locale::Ja, PhraseId::Greeting) => Some(pcm_asset!("ja", "greeting")),
         (Locale::Ja, PhraseId::AcknowledgeName) => Some(pcm_asset!("ja", "acknowledge_name")),
         (Locale::Ja, PhraseId::BatteryLow) => Some(pcm_asset!("ja", "battery_low")),
+        (Locale::Zh, PhraseId::Greeting) => Some(pcm_asset!("zh", "greeting")),
+        (Locale::Zh, PhraseId::AcknowledgeName) => Some(pcm_asset!("zh", "acknowledge_name")),
+        (Locale::Zh, PhraseId::BatteryLow) => Some(pcm_asset!("zh", "battery_low")),
         _ => None,
     }
 }
@@ -459,7 +462,7 @@ mod tests {
             PhraseId::AcknowledgeName,
             PhraseId::BatteryLow,
         ] {
-            for locale in [Locale::En, Locale::Ja] {
+            for locale in [Locale::En, Locale::Ja, Locale::Zh] {
                 let utterance = Utterance::phrase(phrase).with_locale(locale);
                 let src = b
                     .render(&utterance)
@@ -476,26 +479,30 @@ mod tests {
     }
 
     #[test]
-    fn en_verbal_phrases_peak_at_chirp_level() {
+    fn baked_phrases_peak_at_chirp_level() {
         // `scripts/bake-tts.sh` peak-normalizes to -12 dBFS, the chirp
         // tables' amplitude; the resample that follows the gain step
         // moves peaks by a fraction of a dB. ±0.5 dB catches a
         // full-scale re-bake (which clips the amp) and a silent one.
+        // `ja` is excluded: its clips are silent stubs until a Japanese
+        // bake engine is wired up.
         const PEAK_MIN: i32 = 7_771; // -12.5 dBFS
         const PEAK_MAX: i32 = 8_718; // -11.5 dBFS
         let b = BakedBackend::new();
-        for phrase in [
-            PhraseId::Greeting,
-            PhraseId::AcknowledgeName,
-            PhraseId::BatteryLow,
-        ] {
-            let utterance = Utterance::phrase(phrase).with_locale(Locale::En);
-            let pcm = drain(b.render(&utterance).expect("en phrase is baked"));
-            let peak = pcm.iter().map(|&s| i32::from(s).abs()).max().unwrap_or(0);
-            assert!(
-                (PEAK_MIN..=PEAK_MAX).contains(&peak),
-                "{phrase:?}: peak {peak} is outside -12 dBFS ±0.5 dB; re-run `just bake-tts`",
-            );
+        for locale in [Locale::En, Locale::Zh] {
+            for phrase in [
+                PhraseId::Greeting,
+                PhraseId::AcknowledgeName,
+                PhraseId::BatteryLow,
+            ] {
+                let utterance = Utterance::phrase(phrase).with_locale(locale);
+                let pcm = drain(b.render(&utterance).expect("phrase is baked"));
+                let peak = pcm.iter().map(|&s| i32::from(s).abs()).max().unwrap_or(0);
+                assert!(
+                    (PEAK_MIN..=PEAK_MAX).contains(&peak),
+                    "{phrase:?}/{locale:?}: peak {peak} is outside -12 dBFS ±0.5 dB; re-run `just bake-tts`",
+                );
+            }
         }
     }
 
@@ -648,5 +655,6 @@ mod tests {
         // routing SFX through the PCM path.
         assert_eq!(pcm_for(Locale::En, PhraseId::WakeChirp), None);
         assert_eq!(pcm_for(Locale::Ja, PhraseId::PickupChirp), None);
+        assert_eq!(pcm_for(Locale::Zh, PhraseId::LowBatteryChirp), None);
     }
 }
