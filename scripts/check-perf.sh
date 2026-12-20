@@ -18,6 +18,10 @@
 #   wake-word: consuming audio ...  detect_us_avg, wait_max_us, msgs,
 #                                   chunks (only windows with gated=0)
 #   render: perf ...                draw_us_avg, blit_us_avg, loop_ms_avg
+#                                   (r13+ breakdown fields, informational:
+#                                   blit_active_us_avg, blit_spi_us_avg,
+#                                   blit_yield_us_avg, blit_bands_avg,
+#                                   blit_bytes_avg, blit_txn_avg)
 #   camera: perf ...                tracker_us_avg, cascade_slice_max_us,
 #                                   frame_ms, cascade_slices
 #   imu: perf ...                   period_ms_avg, read_max_us
