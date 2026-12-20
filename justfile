@@ -71,6 +71,13 @@ doc-drift:
 verify-boot *args:
     @bash scripts/check-boot.sh {{args}}
 
+# Steady-state performance guard for a soak log (complements verify-boot):
+# checks lagged / PANIC / read_pose / watchdog invariants plus the throttled
+# wake-word, render, camera and imu perf windows against thresholds
+# (override with MAX_DRAW_US=..., MAX_WAKE_WAIT_US=... etc.).
+verify-perf *args:
+    @bash scripts/check-perf.sh {{args}}
+
 # Everything the CI host job runs (adds doc-lint + cargo-deny).
 ci: check
     cargo deny check
