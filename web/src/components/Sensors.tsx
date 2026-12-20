@@ -1,6 +1,7 @@
 import { Show, createSignal, onCleanup, onMount } from "solid-js";
 import type { SensorsSnapshot } from "../types";
 import { showToast } from "../store";
+import { t } from "../i18n";
 
 const POLL_MS = 1000;
 
@@ -9,9 +10,9 @@ function fmtVec(v: readonly [number, number, number], digits: number): string {
 }
 
 function intensityLabel(v: number): string {
-  if (v >= 3) return "high";
-  if (v === 2) return "mid";
-  if (v === 1) return "low";
+  if (v >= 3) return t("sensors.high");
+  if (v === 2) return t("sensors.mid");
+  if (v === 1) return t("sensors.low");
   return "—";
 }
 
@@ -25,7 +26,7 @@ export function Sensors() {
       if (!res.ok) return;
       setData((await res.json()) as SensorsSnapshot);
     } catch (e) {
-      showToast(`/sensors: ${(e as Error).message}`, true);
+      showToast(t("toast.sensors", { msg: (e as Error).message }), true);
     }
   };
 
@@ -39,27 +40,27 @@ export function Sensors() {
 
   return (
     <section>
-      <h2>Sensors</h2>
+      <h2>{t("sensors.title")}</h2>
       <Show
         when={data()}
         fallback={
           <div class="empty">
-            <div class="empty-title">No sensor reads yet</div>
-            <small>/sensors polls every 1 s.</small>
+            <div class="empty-title">{t("sensors.empty.title")}</div>
+            <small>{t("sensors.empty.hint")}</small>
           </div>
         }
       >
         {(s) => (
           <dl class="row">
-            <dt>IMU accel (g)</dt>
+            <dt>{t("sensors.imu-accel")}</dt>
             <dd>{s().imu ? fmtVec(s().imu!.accel_g, 3) : "—"}</dd>
-            <dt>IMU gyro (°/s)</dt>
+            <dt>{t("sensors.imu-gyro")}</dt>
             <dd>{s().imu ? fmtVec(s().imu!.gyro_dps, 2) : "—"}</dd>
-            <dt>Ambient (lux)</dt>
+            <dt>{t("sensors.ambient")}</dt>
             <dd>{s().ambient_lux != null ? s().ambient_lux!.toFixed(2) : "—"}</dd>
-            <dt>Audio RMS</dt>
+            <dt>{t("sensors.audio-rms")}</dt>
             <dd>{s().audio_rms.toFixed(4)}</dd>
-            <dt>Body touch</dt>
+            <dt>{t("sensors.body-touch")}</dt>
             <dd>
               {s().body_touch
                 ? `L:${intensityLabel(s().body_touch!.left)} C:${intensityLabel(s().body_touch!.centre)} R:${intensityLabel(s().body_touch!.right)}`
@@ -68,7 +69,7 @@ export function Sensors() {
           </dl>
         )}
       </Show>
-      <small>Polled every 1 s from GET /sensors. Producers mirror into a snapshot static; HTTP never drains the source signals.</small>
+      <small>{t("sensors.hint")}</small>
     </section>
   );
 }

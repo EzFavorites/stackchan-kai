@@ -1,3 +1,4 @@
+import { t } from "./i18n";
 const TOKEN_KEY = "stackchan-auth-token";
 
 export function getAuthToken(): string {
@@ -24,7 +25,7 @@ export async function authedFetch(
 ): Promise<Response> {
   let res = await fetch(path, { ...init, headers: authHeaders(init.headers) });
   if (res.status === 401) {
-    const next = prompt("Auth token required. Enter Bearer token:", getAuthToken());
+    const next = prompt(t("auth.prompt"), getAuthToken());
     if (next != null) {
       setAuthToken(next);
       res = await fetch(path, { ...init, headers: authHeaders(init.headers) });

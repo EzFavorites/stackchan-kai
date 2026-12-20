@@ -1,6 +1,7 @@
 import { Show } from "solid-js";
 import { snapshot } from "../store";
 import { FaceGlyph } from "./FaceGlyph";
+import { t, wireLabelUpper } from "../i18n";
 
 function Stat(props: {
   label: string;
@@ -38,9 +39,8 @@ function batteryTone(pct: number | null): "ok" | "warn" | "bad" | undefined {
 }
 
 export function StatusBar() {
-  const loading = () => snapshot() == null;
   return (
-    <header class="status-bar" aria-label="Live device telemetry">
+    <header class="status-bar" aria-label={t("statusbar.aria")}>
       <div class="status-face">
         <FaceGlyph size={56} />
       </div>
@@ -49,37 +49,41 @@ export function StatusBar() {
           screen-reader queue on every SSE tick and producing
           continuous read-out on NVDA / VoiceOver. */}
       <div class="status-stats" aria-live="polite">
-        <Stat label="EMOTION" value={snapshot()?.emotion?.toUpperCase() ?? null} loading={loading()} />
-        <Stat label="MOOD" value={snapshot()?.mood?.toUpperCase() ?? null} loading={loading()} />
+        <Show when={snapshot()} fallback={<Stat label={t("stat.emotion")} value={null} loading />}>
+          {(s) => <Stat label={t("stat.emotion")} value={wireLabelUpper("emotion", s().emotion)} />}
+        </Show>
+        <Show when={snapshot()} fallback={<Stat label={t("stat.mood")} value={null} loading />}>
+          {(s) => <Stat label={t("stat.mood")} value={wireLabelUpper("mood", s().mood)} />}
+        </Show>
         <Show
           when={snapshot()}
-          fallback={<Stat label="POSE" value={null} loading />}
+          fallback={<Stat label={t("stat.pose")} value={null} loading />}
         >
           {(s) => {
             const p = s().head_pose;
-            return <Stat label="POSE" value={`${p.pan_deg.toFixed(0)}° / ${p.tilt_deg.toFixed(0)}°`} />;
+            return <Stat label={t("stat.pose")} value={`${p.pan_deg.toFixed(0)}° / ${p.tilt_deg.toFixed(0)}°`} />;
           }}
         </Show>
         <Show
           when={snapshot()}
-          fallback={<Stat label="BATTERY" value={null} loading />}
+          fallback={<Stat label={t("stat.battery")} value={null} loading />}
         >
           {(s) => {
             const b = s().battery;
             const v = b.percent != null ? `${b.percent}%` : "—";
-            return <Stat label="BATTERY" value={v} tone={batteryTone(b.percent)} />;
+            return <Stat label={t("stat.battery")} value={v} tone={batteryTone(b.percent)} />;
           }}
         </Show>
         <Show
           when={snapshot()}
-          fallback={<Stat label="WIFI" value={null} loading />}
+          fallback={<Stat label={t("stat.wifi")} value={null} loading />}
         >
           {(s) => {
             const w = s().wifi;
             return (
               <Stat
-                label="WIFI"
-                value={w.connected ? (w.ip ?? "up") : "down"}
+                label={t("stat.wifi")}
+                value={w.connected ? (w.ip ?? t("wifi.up")) : t("wifi.down")}
                 tone={w.connected ? "ok" : "bad"}
               />
             );
@@ -87,14 +91,14 @@ export function StatusBar() {
         </Show>
         <Show
           when={snapshot()}
-          fallback={<Stat label="AUDIO" value={null} loading />}
+          fallback={<Stat label={t("stat.audio")} value={null} loading />}
         >
           {(s) => {
             const a = s().audio;
             return (
               <Stat
-                label="AUDIO"
-                value={a.muted ? "MUTED" : `${a.volume_pct}%`}
+                label={t("stat.audio")}
+                value={a.muted ? t("audio.muted") : `${a.volume_pct}%`}
                 tone={a.muted ? "warn" : undefined}
               />
             );

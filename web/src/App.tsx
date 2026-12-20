@@ -27,6 +27,7 @@ import { Speak } from "./components/Speak";
 import { TaskHealth } from "./components/TaskHealth";
 import { Telemetry } from "./components/Telemetry";
 import { Toast } from "./components/Toast";
+import { t } from "./i18n";
 
 const EMOTION_KEYS: Record<string, string> = {
   "1": "neutral",
@@ -70,24 +71,24 @@ function KbdOverlay(props: { onClose: () => void }) {
         class="kbd-panel"
         role="dialog"
         aria-modal="true"
-        aria-label="Keyboard shortcuts"
+        aria-label={t("kbd.title")}
         tabindex={-1}
         onClick={(e) => e.stopPropagation()}
       >
-        <h3>Shortcuts</h3>
+        <h3>{t("kbd.heading")}</h3>
         <dl class="kbd-grid">
           <dt>1-9 0 q w e</dt>
-          <dd>set emotion (Behavior)</dd>
+          <dd>{t("kbd.emotion")}</dd>
           <dt>r</dt>
-          <dd>reset</dd>
+          <dd>{t("kbd.reset")}</dd>
           <dt>m</dt>
-          <dd>toggle mute</dd>
+          <dd>{t("kbd.mute")}</dd>
           <dt>g s/b/m/v/y/d/c</dt>
-          <dd>go to section</dd>
+          <dd>{t("kbd.section")}</dd>
           <dt>?</dt>
-          <dd>this overlay</dd>
+          <dd>{t("kbd.overlay")}</dd>
           <dt>Esc</dt>
-          <dd>close</dd>
+          <dd>{t("kbd.close")}</dd>
         </dl>
       </div>
     </div>
@@ -177,18 +178,18 @@ export function App() {
     <>
       <div class="shell">
         <Sidebar />
-        <main class="main" aria-label="Operator console">
+        <main class="main" aria-label={t("console.aria")}>
           <StatusBar />
           <CrashBanner />
           <div class="content">
             <Switch>
               <Match when={section() === "status"}>
-                <PageHead title="Status" tag="LIVE" />
+                <PageHead title={t("page.status")} tag={t("page.status.tag")} />
                 <State />
                 <Telemetry />
               </Match>
               <Match when={section() === "behavior"}>
-                <PageHead title="Behavior" />
+                <PageHead title={t("page.behavior")} />
                 <Emotion />
                 <Mood />
                 <FaceGeometry />
@@ -196,30 +197,30 @@ export function App() {
                 <BehaviorFlags />
               </Match>
               <Match when={section() === "motion"}>
-                <PageHead title="Motion" />
+                <PageHead title={t("page.motion")} />
                 <LookAt />
                 <Gestures />
                 <Calibration />
               </Match>
               <Match when={section() === "voice"}>
-                <PageHead title="Voice" />
+                <PageHead title={t("page.voice")} />
                 <Audio />
                 <Speak />
                 <Listen />
               </Match>
               <Match when={section() === "vision"}>
-                <PageHead title="Vision" />
+                <PageHead title={t("page.vision")} />
                 <Camera />
                 <Pair />
               </Match>
               <Match when={section() === "diagnostics"}>
-                <PageHead title="Diagnostics" />
+                <PageHead title={t("page.diagnostics")} />
                 <TaskHealth />
                 <Sensors />
                 <Events />
               </Match>
               <Match when={section() === "system"}>
-                <PageHead title="System" />
+                <PageHead title={t("page.system")} />
                 <Settings />
                 <Appearance />
                 <Recovery />

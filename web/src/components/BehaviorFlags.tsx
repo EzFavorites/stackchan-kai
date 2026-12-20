@@ -1,5 +1,6 @@
 import { For, Show, createSignal, onMount } from "solid-js";
 import { authedFetch } from "../auth";
+import { locale, t } from "../i18n";
 import { showToast } from "../store";
 import type { Settings as SettingsType } from "../types";
 
@@ -8,10 +9,10 @@ import type { Settings as SettingsType } from "../types";
 // POST /behavior accepts. Reboot-only fields (wake_word_*) stay
 // behind PUT /settings on the System page.
 const FLAGS = [
-  { field: "soliloquy_enabled", label: "Soliloquy" },
-  { field: "hourly_chime_enabled", label: "Hourly chime" },
-  { field: "battery_icon_enabled", label: "Battery icon" },
-  { field: "toast_overlay_enabled", label: "Toast overlay" },
+  { field: "soliloquy_enabled", key: "flags.soliloquy" },
+  { field: "hourly_chime_enabled", key: "flags.hourly_chime" },
+  { field: "battery_icon_enabled", key: "flags.battery_icon" },
+  { field: "toast_overlay_enabled", key: "flags.toast_overlay" },
 ] as const;
 
 type FlagField = (typeof FLAGS)[number]["field"];
@@ -28,9 +29,9 @@ export function BehaviorFlags() {
       if (!res.ok) {
         setLoadFailed(true);
         if (res.status === 503) {
-          showToast("behavior flags unavailable (no SD card)", true);
+          showToast(t("toast.flags.unavailable"), true);
         } else {
-          showToast(`GET /settings: ${res.status}`, true);
+          showToast(t("toast.get_settings", { status: res.status }), true);
         }
         return;
       }
@@ -49,23 +50,26 @@ export function BehaviorFlags() {
 
   onMount(load);
 
-  const toggle = async (field: FlagField, value: boolean): Promise<boolean> => {
+  const toggle = async (flag: (typeof FLAGS)[number], value: boolean): Promise<boolean> => {
     try {
       const res = await authedFetch("/behavior", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ field, value }),
+        body: JSON.stringify({ field: flag.field, value }),
       });
       if (!res.ok) {
         const text = await res.text().catch(() => "");
         throw new Error(`${res.status}: ${text || res.statusText}`);
       }
-      setFlags((curr) => (curr ? { ...curr, [field]: value } : curr));
+      setFlags((curr) => (curr ? { ...curr, [flag.field]: value } : curr));
       const reply = (await res.json().catch(() => ({}))) as { reboot_required?: boolean };
+      // English keeps the raw field id (as before); zh substitutes the
+      // translated row label so the toast stays fully localized.
+      const fieldLabel = locale() === "en" ? flag.field : t(flag.key);
       showToast(
         reply.reboot_required
-          ? `${field} → ${value ? "on" : "off"} — reboot to apply`
-          : `${field} → ${value ? "on" : "off"}`,
+          ? t(value ? "toast.flag.on-reboot" : "toast.flag.off-reboot", { field: fieldLabel })
+          : t(value ? "toast.flag.on" : "toast.flag.off", { field: fieldLabel }),
       );
       return true;
     } catch (e) {
@@ -76,15 +80,15 @@ export function BehaviorFlags() {
 
   return (
     <section>
-      <h2>Flags</h2>
+      <h2>{t("flags.title")}</h2>
       <Show
         when={flags()}
         fallback={
-          <Show when={loadFailed()} fallback={<small>Loading…</small>}>
+          <Show when={loadFailed()} fallback={<small>{t("flags.loading")}</small>}>
             <small>
-              Flags unavailable — GET /settings failed (no SD card?).{" "}
+              {t("flags.unavailable")}{" "}
               <button type="button" onClick={() => void load()}>
-                Retry
+                {t("flags.retry")}
               </button>
             </small>
           </Show>
@@ -93,19 +97,19 @@ export function BehaviorFlags() {
         {(f) => (
           <div class="btn-row">
             <For each={FLAGS}>
-              {({ field, label }) => (
+              {(flag) => (
                 <label>
                   <input
                     type="checkbox"
-                    checked={f()[field]}
+                    checked={f()[flag.field]}
                     onChange={(e) => {
                       const el = e.currentTarget;
-                      void toggle(field, el.checked).then((ok) => {
-                        if (!ok) el.checked = f()[field];
+                      void toggle(flag, el.checked).then((ok) => {
+                        if (!ok) el.checked = f()[flag.field];
                       });
                     }}
                   />
-                  {label}
+                  {t(flag.key)}
                 </label>
               )}
             </For>
@@ -113,9 +117,11 @@ export function BehaviorFlags() {
         )}
       </Show>
       <small>
-        Each toggle persists one boolean to <code>STACKCHAN.RON</code> via POST /behavior. The
-        consuming task captures its flag at boot, so changes take effect on the next reboot —
-        the firmware replies <code>reboot_required</code> to make that explicit.
+        {t("flags.hint.a")}
+        <code>STACKCHAN.RON</code>
+        {t("flags.hint.b")}
+        <code>reboot_required</code>
+        {t("flags.hint.c")}
       </small>
     </section>
   );

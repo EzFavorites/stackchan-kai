@@ -1,6 +1,7 @@
 import { Show, createMemo } from "solid-js";
 import { series, snapshot } from "../store";
 import { Sparkline } from "./Sparkline";
+import { t } from "../i18n";
 
 function SparkCard(props: {
   label: string;
@@ -35,40 +36,40 @@ export function Telemetry() {
 
   return (
     <section>
-      <h2>Telemetry</h2>
+      <h2>{t("telemetry.title")}</h2>
       <Show
         when={snapshot()}
         fallback={
           <div class="empty">
-            <div class="empty-title">No telemetry yet</div>
-            <small>Cards fill in once samples arrive on /state/stream.</small>
+            <div class="empty-title">{t("telemetry.empty.title")}</div>
+            <small>{t("telemetry.empty.hint")}</small>
           </div>
         }
       >
         <div class="spark-grid">
           <SparkCard
-            label="BATTERY · LAST 2m"
+            label={t("spark.battery")}
             values={series("battery_pct")}
             value={battery() != null ? `${battery()}%` : "—"}
             min={0}
             max={100}
           />
           <SparkCard
-            label="VOLUME · LAST 2m"
+            label={t("spark.volume")}
             values={series("audio_volume_pct")}
             value={`${volume() ?? 0}%`}
             min={0}
             max={100}
           />
           <SparkCard
-            label="PAN · LAST 2m"
+            label={t("spark.pan")}
             values={series("pan_deg")}
             value={`${(pan() ?? 0).toFixed(0)}°`}
             min={-60}
             max={60}
           />
           <SparkCard
-            label="TILT · LAST 2m"
+            label={t("spark.tilt")}
             values={series("tilt_deg")}
             value={`${(tilt() ?? 0).toFixed(0)}°`}
             min={-30}
@@ -76,7 +77,7 @@ export function Telemetry() {
           />
         </div>
       </Show>
-      <small>Client-side ring buffer of the last ~2 min of /state SSE samples; resets on reload.</small>
+      <small>{t("telemetry.hint")}</small>
     </section>
   );
 }

@@ -1,5 +1,6 @@
 import { createSignal, onMount } from "solid-js";
 import { authedFetch, setAuthToken } from "../auth";
+import { t } from "../i18n";
 import { showToast, snapshot } from "../store";
 import type { Settings as SettingsType } from "../types";
 
@@ -19,9 +20,9 @@ export function Settings() {
       const res = await fetch("/settings");
       if (!res.ok) {
         if (res.status === 503) {
-          showToast("settings unavailable (no SD card)", true);
+          showToast(t("toast.settings.unavailable"), true);
         } else {
-          showToast(`GET /settings: ${res.status}`, true);
+          showToast(t("toast.get_settings", { status: res.status }), true);
         }
         return;
       }
@@ -53,9 +54,9 @@ export function Settings() {
       const freshRes = await fetch("/settings");
       if (!freshRes.ok) {
         if (freshRes.status === 503) {
-          throw new Error("settings unavailable (no SD card)");
+          throw new Error(t("toast.settings.unavailable"));
         }
-        throw new Error(`GET /settings: ${freshRes.status}`);
+        throw new Error(t("toast.get_settings", { status: freshRes.status }));
       }
       const fresh = (await freshRes.json()) as SettingsType;
       const audio = snapshot()?.audio ?? fresh.audio;
@@ -114,9 +115,7 @@ export function Settings() {
       }
       const reply = (await res.json().catch(() => ({}))) as { reboot_required?: boolean };
       showToast(
-        reply.reboot_required
-          ? "saved — reboot to apply mdns / sntp / tracker changes"
-          : "saved — applied without reboot",
+        reply.reboot_required ? t("toast.settings.saved-reboot") : t("toast.settings.saved"),
       );
     } catch (e) {
       showToast(e instanceof Error ? e.message : String(e), true);
@@ -144,7 +143,7 @@ export function Settings() {
       a.click();
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 0);
-      showToast("backup downloaded");
+      showToast(t("toast.backup.downloaded"));
     } catch (e) {
       showToast(e instanceof Error ? e.message : String(e), true);
     }
@@ -152,10 +151,10 @@ export function Settings() {
 
   return (
     <section>
-      <h2>Settings</h2>
+      <h2>{t("settings.title")}</h2>
       <form class="grid" onSubmit={submit}>
         <label>
-          SSID
+          {t("settings.ssid")}
           <input
             type="text"
             autocomplete="off"
@@ -164,17 +163,17 @@ export function Settings() {
           />
         </label>
         <label>
-          PSK
+          {t("settings.psk")}
           <input
             type="password"
             autocomplete="off"
-            placeholder="(cleared = open AP)"
+            placeholder={t("settings.psk.placeholder")}
             value={psk()}
             onInput={(e) => setPsk(e.currentTarget.value)}
           />
         </label>
         <label>
-          Country
+          {t("settings.country")}
           <input
             type="text"
             maxlength={2}
@@ -183,7 +182,7 @@ export function Settings() {
           />
         </label>
         <label>
-          mDNS hostname
+          {t("settings.hostname")}
           <input
             type="text"
             value={hostname()}
@@ -191,7 +190,7 @@ export function Settings() {
           />
         </label>
         <label>
-          SNTP servers (comma-separated)
+          {t("settings.sntp")}
           <input
             type="text"
             value={sntp()}
@@ -199,7 +198,7 @@ export function Settings() {
           />
         </label>
         <label>
-          Auth token
+          {t("settings.token")}
           <input
             type="password"
             autocomplete="off"
@@ -208,7 +207,7 @@ export function Settings() {
           />
         </label>
         <label>
-          Sidecar URL
+          {t("settings.sidecar-url")}
           <input
             type="text"
             autocomplete="off"
@@ -218,31 +217,28 @@ export function Settings() {
           />
         </label>
         <label>
-          Sidecar bearer token
+          {t("settings.sidecar-token")}
           <input
             type="password"
             autocomplete="off"
-            placeholder="(cleared = no Authorization header)"
+            placeholder={t("settings.sidecar-token.placeholder")}
             value={sidecarToken()}
             onInput={(e) => setSidecarToken(e.currentTarget.value)}
           />
         </label>
         <div class="btn-row">
-          <button type="submit">Save</button>
+          <button type="submit">{t("settings.save")}</button>
           <button type="button" onClick={load}>
-            Reload
+            {t("settings.reload")}
           </button>
           <button type="button" onClick={downloadBackup} style="margin-left:auto">
-            Download backup
+            {t("settings.backup")}
           </button>
         </div>
         <small>
-          PSK, auth token, and sidecar bearer token show as <code>***</code> in
-          GET and pre-fill into the form. Submit unchanged to keep the current
-          value, clear the field to disable (open AP / auth off / no Authorization
-          header), or type a new value to overwrite. Download backup calls
-          GET /settings/backup, which is the one auth-gated read — restore by
-          pasting the file contents back into the form fields.
+          {t("settings.hint.a")}
+          <code>***</code>
+          {t("settings.hint.b")}
         </small>
       </form>
     </section>

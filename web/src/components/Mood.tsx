@@ -1,6 +1,7 @@
 import { For } from "solid-js";
 import { postJson } from "../auth";
 import { showToast, snapshot } from "../store";
+import { t, wireLabel, wireButton } from "../i18n";
 
 // Wire-string vocabulary mirrors `Mood::wire_str` in
 // `crates/stackchan-core/src/mood.rs`.
@@ -10,7 +11,7 @@ export function Mood() {
   const send = async (mood: string) => {
     try {
       await postJson("/mood", { mood });
-      showToast(`mood → ${mood}`);
+      showToast(t("toast.mood", { name: wireLabel("mood", mood) }));
     } catch (e) {
       showToast((e as Error).message, true);
     }
@@ -18,7 +19,7 @@ export function Mood() {
 
   return (
     <section>
-      <h2>Mood</h2>
+      <h2>{t("mood.title")}</h2>
       <div class="btn-row">
         <For each={MOODS}>
           {(name) => {
@@ -29,16 +30,13 @@ export function Mood() {
                 style={active() ? "border-color:var(--accent)" : ""}
                 data-mood={name}
               >
-                {name.charAt(0).toUpperCase() + name.slice(1)}
+                {wireButton("mood", name)}
               </button>
             );
           }}
         </For>
       </div>
-      <small>
-        Mood scales blink rate, breath depth, and idle drift on top of the active emotion.
-        Runtime-only — resets to Neutral on reboot.
-      </small>
+      <small>{t("mood.hint")}</small>
     </section>
   );
 }

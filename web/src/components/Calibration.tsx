@@ -1,6 +1,7 @@
 import { Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { authedFetch, postJson } from "../auth";
 import { showToast, snapshot } from "../store";
+import { t } from "../i18n";
 import { TRACKER_DEFAULT } from "../types";
 import type { HeadOffsets, Settings as SettingsType, Tracker } from "../types";
 
@@ -47,9 +48,9 @@ export function Calibration() {
       const res = await fetch("/settings");
       if (!res.ok) {
         if (res.status === 503) {
-          showToast("calibration unavailable (no SD card)", true);
+          showToast(t("toast.calib.unavailable"), true);
         } else {
-          showToast(`GET /settings: ${res.status}`, true);
+          showToast(t("toast.get_settings", { status: res.status }), true);
         }
         return;
       }
@@ -64,7 +65,7 @@ export function Calibration() {
     try {
       const res = await fetch("/head/offsets");
       if (!res.ok) {
-        showToast(`GET /head/offsets: ${res.status}`, true);
+        showToast(t("toast.get_offsets", { status: res.status }), true);
         return;
       }
       const o = (await res.json()) as HeadOffsets;
@@ -88,9 +89,9 @@ export function Calibration() {
       const freshRes = await fetch("/settings");
       if (!freshRes.ok) {
         if (freshRes.status === 503) {
-          throw new Error("settings unavailable (no SD card)");
+          throw new Error(t("toast.settings.unavailable"));
         }
-        throw new Error(`GET /settings: ${freshRes.status}`);
+        throw new Error(t("toast.get_settings", { status: freshRes.status }));
       }
       const fresh = (await freshRes.json()) as SettingsType;
       const body: SettingsType = { ...fresh, tracker: tracker() };
@@ -104,7 +105,7 @@ export function Calibration() {
         throw new Error(`${res.status}: ${text || res.statusText}`);
       }
       const reply = (await res.json().catch(() => ({}))) as { reboot_required?: boolean };
-      showToast(reply.reboot_required ? "tracker saved — reboot to apply" : "tracker saved");
+      showToast(reply.reboot_required ? t("toast.tracker.saved-reboot") : t("toast.tracker.saved"));
     } catch (e) {
       showToast(e instanceof Error ? e.message : String(e), true);
     }
@@ -113,7 +114,12 @@ export function Calibration() {
   const saveOffsets = async () => {
     try {
       await postJson("/head/offsets", offsets());
-      showToast(`offsets saved — yaw ${offsets().yaw_offset_deg}°, tilt ${offsets().tilt_offset_deg}°`);
+      showToast(
+        t("toast.offsets.saved", {
+          yaw: offsets().yaw_offset_deg,
+          tilt: offsets().tilt_offset_deg,
+        }),
+      );
     } catch (e) {
       showToast(e instanceof Error ? e.message : String(e), true);
     }
@@ -140,10 +146,10 @@ export function Calibration() {
       const buf = new Uint8Array(await viewRes.arrayBuffer());
       const expected = FRAME_WIDTH * FRAME_HEIGHT * 2;
       if (buf.length !== expected) {
-        throw new Error(`unexpected size ${buf.length}; want ${expected}`);
+        throw new Error(t("toast.snapshot.size", { got: buf.length, want: expected }));
       }
       const ctx = canvasRef?.getContext("2d");
-      if (!ctx) throw new Error("canvas 2d context unavailable");
+      if (!ctx) throw new Error(t("toast.canvas.unavailable"));
       ctx.putImageData(rgb565beToImageData(buf), 0, 0);
       setHasSnapshot(true);
     } catch (e) {
@@ -178,21 +184,21 @@ export function Calibration() {
 
   return (
     <section>
-      <h2>Calibration</h2>
+      <h2>{t("calib.title")}</h2>
 
-      <h3>Camera</h3>
+      <h3>{t("calib.camera")}</h3>
       <div class="btn-row">
         <button type="button" onClick={() => void capture()}>
-          Capture &amp; view
+          {t("calib.capture")}
         </button>
         <button type="button" onClick={toggleAutoCapture}>
-          <Show when={autoCapture()} fallback="Auto-capture (every 2 s)">
-            Stop auto-capture
+          <Show when={autoCapture()} fallback={t("calib.auto-start")}>
+            {t("calib.auto-stop")}
           </Show>
         </button>
         <button type="button" onClick={() => void toggleCameraMode()}>
-          <Show when={cameraMode()} fallback="LCD: avatar → camera">
-            LCD: camera → avatar
+          <Show when={cameraMode()} fallback={t("calib.lcd-to-camera")}>
+            {t("calib.lcd-to-avatar")}
           </Show>
         </button>
       </div>
@@ -208,10 +214,10 @@ export function Calibration() {
         }}
       />
 
-      <h3>Tracker</h3>
+      <h3>{t("calib.tracker")}</h3>
       <div class="grid grid-2">
         <label>
-          Horizontal FOV: <span>{tracker().fov_h_deg.toFixed(1)}°</span>
+          {t("calib.fov-h")} <span>{tracker().fov_h_deg.toFixed(1)}°</span>
           <input
             type="range"
             min={20}
@@ -224,7 +230,7 @@ export function Calibration() {
           />
         </label>
         <label>
-          Vertical FOV: <span>{tracker().fov_v_deg.toFixed(1)}°</span>
+          {t("calib.fov-v")} <span>{tracker().fov_v_deg.toFixed(1)}°</span>
           <input
             type="range"
             min={20}
@@ -237,7 +243,7 @@ export function Calibration() {
           />
         </label>
         <label>
-          Smoothing α: <span>{tracker().target_smoothing_alpha.toFixed(2)}</span>
+          {t("calib.smooth")} <span>{tracker().target_smoothing_alpha.toFixed(2)}</span>
           <input
             type="range"
             min={0.1}
@@ -259,7 +265,7 @@ export function Calibration() {
               checked={tracker().flip_x}
               onChange={(e) => setTracker({ ...tracker(), flip_x: e.currentTarget.checked })}
             />
-            Flip X
+            {t("calib.flip-x")}
           </label>
           <label style="margin-left:1em">
             <input
@@ -267,30 +273,30 @@ export function Calibration() {
               checked={tracker().flip_y}
               onChange={(e) => setTracker({ ...tracker(), flip_y: e.currentTarget.checked })}
             />
-            Flip Y
+            {t("calib.flip-y")}
           </label>
         </div>
       </div>
       <div class="btn-row">
         <button type="button" onClick={() => void saveTracker()}>
-          Save tracker
+          {t("calib.save-tracker")}
         </button>
         <button type="button" onClick={() => void loadSettings()}>
-          Reload
+          {t("calib.reload")}
         </button>
         <button
           type="button"
           onClick={() => setTracker(TRACKER_DEFAULT)}
-          title="Reset to host-side fallback values (defined in this dashboard build; may drift from the firmware's actual defaults). Does not persist; click Save to apply."
+          title={t("calib.reset-defaults.title")}
         >
-          Reset to defaults
+          {t("calib.reset-defaults")}
         </button>
       </div>
 
-      <h3>Head offsets</h3>
+      <h3>{t("calib.head-offsets")}</h3>
       <div class="grid grid-2">
         <label>
-          Yaw offset: <span>{offsets().yaw_offset_deg.toFixed(1)}°</span>
+          {t("calib.yaw-offset")} <span>{offsets().yaw_offset_deg.toFixed(1)}°</span>
           <input
             type="range"
             min={-30}
@@ -303,7 +309,7 @@ export function Calibration() {
           />
         </label>
         <label>
-          Tilt offset: <span>{offsets().tilt_offset_deg.toFixed(1)}°</span>
+          {t("calib.tilt-offset")} <span>{offsets().tilt_offset_deg.toFixed(1)}°</span>
           <input
             type="range"
             min={-30}
@@ -318,24 +324,21 @@ export function Calibration() {
       </div>
       <div class="btn-row">
         <button type="button" onClick={() => void saveOffsets()}>
-          Save offsets
+          {t("calib.save-offsets")}
         </button>
         <button type="button" onClick={() => void loadOffsets()}>
-          Reload
+          {t("calib.reload")}
         </button>
-        <button type="button" onClick={() => setOffsets(HEAD_OFFSETS_DEFAULT)} title="Revert local edits to zero (does not persist; click Save to apply).">
-          Reset to zero
+        <button
+          type="button"
+          onClick={() => setOffsets(HEAD_OFFSETS_DEFAULT)}
+          title={t("calib.reset-zero.title")}
+        >
+          {t("calib.reset-zero")}
         </button>
       </div>
 
-      <small>
-        FOV: place a target at a known angle, POST /look-at, see if the head over- or
-        under-rotates; scale the FOV proportionally. Flips: move the target left of centre and
-        check the head turns left too — if it goes the wrong way, toggle Flip X. Same for
-        vertical with Flip Y. Smoothing α: 1.0 is pass-through (most responsive); lower values
-        add EMA inertia. Head offsets: command pan = 0 / tilt = 0, eyeball whether the head is
-        pointing dead ahead, then nudge the offsets so it does.
-      </small>
+      <small>{t("calib.hint")}</small>
     </section>
   );
 }

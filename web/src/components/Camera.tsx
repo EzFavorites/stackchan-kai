@@ -1,6 +1,7 @@
 import { Show, createMemo, createSignal } from "solid-js";
 import { authedFetch, postJson } from "../auth";
 import { showToast, snapshot } from "../store";
+import { t } from "../i18n";
 
 /// QVGA frame width — must match the firmware tracker's `WIDTH`.
 const FRAME_WIDTH = 320;
@@ -46,7 +47,7 @@ export function Camera() {
     const next = !previewActive();
     try {
       await postJson("/camera/mode", { enabled: next });
-      showToast(next ? "camera preview" : "avatar mode");
+      showToast(next ? t("toast.camera.preview") : t("toast.camera.avatar"));
     } catch (e) {
       showToast((e as Error).message, true);
     }
@@ -59,7 +60,7 @@ export function Camera() {
         const text = await res.text().catch(() => "");
         throw new Error(`${res.status}: ${text || res.statusText}`);
       }
-      showToast("capture queued — fetch with View capture in ~500 ms");
+      showToast(t("toast.capture.queued"));
     } catch (e) {
       showToast((e as Error).message, true);
     }
@@ -75,13 +76,13 @@ export function Camera() {
       const buf = new Uint8Array(await res.arrayBuffer());
       const expected = FRAME_WIDTH * FRAME_HEIGHT * 2;
       if (buf.length !== expected) {
-        throw new Error(`unexpected size ${buf.length}; want ${expected}`);
+        throw new Error(t("toast.snapshot.size", { got: buf.length, want: expected }));
       }
       const ctx = canvasRef?.getContext("2d");
-      if (!ctx) throw new Error("canvas 2d context unavailable");
+      if (!ctx) throw new Error(t("toast.canvas.unavailable"));
       ctx.putImageData(rgb565beToImageData(buf), 0, 0);
       setHasSnapshot(true);
-      showToast("snapshot rendered");
+      showToast(t("toast.snapshot.rendered"));
     } catch (e) {
       showToast((e as Error).message, true);
     }
@@ -89,18 +90,18 @@ export function Camera() {
 
   return (
     <section>
-      <h2>Camera</h2>
+      <h2>{t("camera.title")}</h2>
       <div class="btn-row">
         <button type="button" onClick={toggleMode}>
-          <Show when={previewActive()} fallback="Show preview">
-            Hide preview
+          <Show when={previewActive()} fallback={t("camera.show")}>
+            {t("camera.hide")}
           </Show>
         </button>
         <button type="button" onClick={capture}>
-          Capture frame
+          {t("camera.capture")}
         </button>
         <button type="button" onClick={view}>
-          View capture
+          {t("camera.view")}
         </button>
       </div>
       <canvas
@@ -114,10 +115,7 @@ export function Camera() {
           border: "1px solid var(--muted)",
         }}
       />
-      <small>
-        Preview swaps the LCD between avatar and live camera; tracking continues either way.
-        Capture writes /sd/CAPTURE.565 (raw QVGA RGB565); View capture fetches and renders it.
-      </small>
+      <small>{t("camera.hint")}</small>
     </section>
   );
 }

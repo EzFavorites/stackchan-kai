@@ -3,6 +3,7 @@ import { postJson } from "../auth";
 import { toggleMute } from "../actions";
 import { series, showToast, snapshot } from "../store";
 import { Sparkline } from "./Sparkline";
+import { t } from "../i18n";
 
 const DEBOUNCE_MS = 250;
 
@@ -29,7 +30,7 @@ export function Audio() {
       timer = null;
       try {
         await postJson("/volume", { level });
-        showToast(`volume → ${level}%`);
+        showToast(t("toast.volume", { v: level }));
       } catch (e) {
         showToast((e as Error).message, true);
       }
@@ -38,9 +39,9 @@ export function Audio() {
 
   return (
     <section>
-      <h2>Audio</h2>
+      <h2>{t("audio.title")}</h2>
       <label>
-        Volume: <span>{volume()}%</span>
+        {t("audio.volume")} <span>{volume()}%</span>
         <input
           type="range"
           min={0}
@@ -58,20 +59,17 @@ export function Audio() {
       </label>
       <div class="spark-card" style="margin-top:8px">
         <div class="spark-head">
-          <span class="spark-label">VOLUME · LAST 2m</span>
+          <span class="spark-label">{t("spark.volume")}</span>
           <span class="spark-value">{volume()}%</span>
         </div>
         <Sparkline values={series("audio_volume_pct")} width={300} height={32} min={0} max={100} fill="var(--accent-soft)" />
       </div>
       <div class="btn-row" style="margin-top:8px">
         <button type="button" onClick={toggleMute} data-shortcut="mute">
-          {muted() ? "Unmute" : "Mute"}
+          {muted() ? t("audio.unmute") : t("audio.mute")}
         </button>
       </div>
-      <small>
-        Slider POSTs /volume after a brief debounce. Mute is independent of volume so
-        unmuting restores the prior level. Both persist to STACKCHAN.RON.
-      </small>
+      <small>{t("audio.hint")}</small>
     </section>
   );
 }

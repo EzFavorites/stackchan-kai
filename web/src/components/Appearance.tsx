@@ -1,5 +1,6 @@
 import { createSignal, onMount } from "solid-js";
 import { authedFetch } from "../auth";
+import { t, wireLabel } from "../i18n";
 import { showToast } from "../store";
 import type { Settings as SettingsType } from "../types";
 
@@ -10,7 +11,8 @@ import type { Settings as SettingsType } from "../types";
 const PALETTES = ["", "default", "dark", "cute", "dog"] as const;
 const GEOMETRIES = ["", "default", "chibi", "wide", "sleepy"] as const;
 
-const label = (v: string) => (v === "" ? "(not pinned)" : v);
+const label = (kind: "palette" | "geometry", v: string) =>
+  v === "" ? t("appearance.not-pinned") : wireLabel(kind, v);
 
 export function Appearance() {
   const [palette, setPalette] = createSignal("");
@@ -64,7 +66,7 @@ export function Appearance() {
         const text = await res.text().catch(() => "");
         throw new Error(`${res.status}: ${text || res.statusText}`);
       }
-      showToast("saved — boot appearance applies on next reboot");
+      showToast(t("toast.appearance.saved"));
     } catch (e) {
       showToast(e instanceof Error ? e.message : String(e), true);
     }
@@ -72,37 +74,36 @@ export function Appearance() {
 
   return (
     <section>
-      <h2>Boot appearance</h2>
+      <h2>{t("appearance.title")}</h2>
       <form class="grid" onSubmit={submit}>
         <label>
-          Palette
+          {t("appearance.palette")}
           <select value={palette()} onChange={(e) => setPalette(e.currentTarget.value)}>
             {PALETTES.map((p) => (
-              <option value={p}>{label(p)}</option>
+              <option value={p}>{label("palette", p)}</option>
             ))}
           </select>
         </label>
         <label>
-          Face geometry
+          {t("appearance.geometry")}
           <select value={geometry()} onChange={(e) => setGeometry(e.currentTarget.value)}>
             {GEOMETRIES.map((g) => (
-              <option value={g}>{label(g)}</option>
+              <option value={g}>{label("geometry", g)}</option>
             ))}
           </select>
         </label>
         <div class="btn-row">
-          <button type="submit">Save</button>
+          <button type="submit">{t("settings.save")}</button>
           <button type="button" onClick={load}>
-            Reload
+            {t("settings.reload")}
           </button>
         </div>
         <small>
-          These are BOOT defaults: they seed the runtime store only on first
-          boot (when <code>RUNTIME.RON</code> is absent). A later live change via
-          the Behavior page's Palette and Face cards (POST /palette /
-          POST /face-geometry) persists to the runtime store and wins on
-          subsequent boots. Leave a field as
-          <code>(not pinned)</code> to fall back to the firmware default.
+          {t("appearance.hint.a")}
+          <code>RUNTIME.RON</code>
+          {t("appearance.hint.b")}
+          <code>{t("appearance.not-pinned")}</code>
+          {t("appearance.hint.c")}
         </small>
       </form>
     </section>

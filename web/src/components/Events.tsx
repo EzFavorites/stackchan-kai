@@ -1,6 +1,7 @@
 import { For, Show, createSignal, onCleanup, onMount } from "solid-js";
 import type { EventEntry, EventsResponse } from "../types";
 import { showToast } from "../store";
+import { t, eventKindLabel } from "../i18n";
 
 const POLL_MS = 3000;
 
@@ -33,7 +34,7 @@ export function Events() {
       if (!res.ok) return;
       setData((await res.json()) as EventsResponse);
     } catch (e) {
-      showToast(`/events: ${(e as Error).message}`, true);
+      showToast(t("toast.events", { msg: (e as Error).message }), true);
     } finally {
       if (!cancelled) {
         timer = setTimeout(() => void tick(), POLL_MS);
@@ -51,13 +52,13 @@ export function Events() {
 
   return (
     <section>
-      <h2>Events</h2>
+      <h2>{t("events.title")}</h2>
       <Show
         when={data()}
         fallback={
           <div class="empty">
-            <div class="empty-title">No events yet</div>
-            <small>/events polls every 3 s.</small>
+            <div class="empty-title">{t("events.empty.title")}</div>
+            <small>{t("events.empty.hint")}</small>
           </div>
         }
       >
@@ -65,16 +66,16 @@ export function Events() {
           <>
             <div class="tl-head">
               <span class="tl-count">{s().total}</span>
-              <span class="tl-count-label">since boot</span>
+              <span class="tl-count-label">{t("events.since-boot")}</span>
               <span class="tl-legend">
-                <span class="tl-legend-item tl-lifecycle">lifecycle</span>
-                <span class="tl-legend-item tl-control">control</span>
-                <span class="tl-legend-item tl-warn">warn</span>
+                <span class="tl-legend-item tl-lifecycle">{t("events.legend.lifecycle")}</span>
+                <span class="tl-legend-item tl-control">{t("events.legend.control")}</span>
+                <span class="tl-legend-item tl-warn">{t("events.legend.warn")}</span>
               </span>
             </div>
             <Show
               when={s().events.length > 0}
-              fallback={<small>no events buffered</small>}
+              fallback={<small>{t("events.none")}</small>}
             >
               <ol class="timeline">
                 <For each={s().events.slice().reverse()}>
@@ -82,7 +83,7 @@ export function Events() {
                     <li class={kindClass(e.kind)}>
                       <span class="tl-time">{fmtTimestamp(e.at_ms)}</span>
                       <span class="tl-dot" aria-hidden="true" />
-                      <span class="tl-kind">{e.kind}</span>
+                      <span class="tl-kind">{eventKindLabel(e.kind)}</span>
                       <span class="tl-msg">{e.message}</span>
                     </li>
                   )}

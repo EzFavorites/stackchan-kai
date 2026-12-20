@@ -1,5 +1,6 @@
 import { For } from "solid-js";
 import { postJson } from "../auth";
+import { t, wireButton, wireLabel } from "../i18n";
 import { showToast, snapshot } from "../store";
 
 // Wire-string vocabulary mirrors `FaceGeometry::wire_str` in
@@ -10,7 +11,7 @@ export function FaceGeometry() {
   const send = async (geometry: string) => {
     try {
       await postJson("/face-geometry", { geometry });
-      showToast(`face → ${geometry}`);
+      showToast(t("toast.face", { name: wireLabel("geometry", geometry) }));
     } catch (e) {
       showToast(e instanceof Error ? e.message : String(e), true);
     }
@@ -18,7 +19,7 @@ export function FaceGeometry() {
 
   return (
     <section>
-      <h2>Face</h2>
+      <h2>{t("face.title")}</h2>
       <div class="btn-row">
         <For each={GEOMETRIES}>
           {(name) => {
@@ -29,16 +30,13 @@ export function FaceGeometry() {
                 style={active() ? "border-color:var(--accent)" : ""}
                 data-face-geometry={name}
               >
-                {name.charAt(0).toUpperCase() + name.slice(1)}
+                {wireButton("geometry", name)}
               </button>
             );
           }}
         </For>
       </div>
-      <small>
-        Picks the eye + mouth baseline silhouette. Emotion still scales eye size, blink rate, and
-        breath depth on top of this. Persists across reboots via the runtime store.
-      </small>
+      <small>{t("face.hint")}</small>
     </section>
   );
 }

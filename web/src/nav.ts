@@ -11,19 +11,20 @@ export type SectionId =
 
 export type Section = {
   id: SectionId;
-  label: string;
   hotkey: string;
   glyph: string;
 };
 
+/// Section names render through `t("nav.<id>")` so the rail follows the
+/// dashboard locale; the id stays the hash-router + hotkey key.
 export const SECTIONS: readonly Section[] = [
-  { id: "status", label: "Status", hotkey: "s", glyph: "◇" },
-  { id: "behavior", label: "Behavior", hotkey: "b", glyph: "◉" },
-  { id: "motion", label: "Motion", hotkey: "m", glyph: "↻" },
-  { id: "voice", label: "Voice", hotkey: "v", glyph: "≋" },
-  { id: "vision", label: "Vision", hotkey: "y", glyph: "▣" },
-  { id: "diagnostics", label: "Diagnostics", hotkey: "d", glyph: "✦" },
-  { id: "system", label: "System", hotkey: "c", glyph: "⚙" },
+  { id: "status", hotkey: "s", glyph: "◇" },
+  { id: "behavior", hotkey: "b", glyph: "◉" },
+  { id: "motion", hotkey: "m", glyph: "↻" },
+  { id: "voice", hotkey: "v", glyph: "≋" },
+  { id: "vision", hotkey: "y", glyph: "▣" },
+  { id: "diagnostics", hotkey: "d", glyph: "✦" },
+  { id: "system", hotkey: "c", glyph: "⚙" },
 ] as const;
 
 const hashId = (): SectionId => {

@@ -1,5 +1,6 @@
 import { createSignal } from "solid-js";
 import { postJson } from "../auth";
+import { t } from "../i18n";
 import { showToast } from "../store";
 import { PosePad } from "./PosePad";
 
@@ -16,7 +17,7 @@ export function LookAt() {
         tilt_deg: tilt(),
         hold_ms: HOLD_MS,
       });
-      showToast(`look-at ${pan()}°, ${tilt()}°`);
+      showToast(t("toast.lookat", { pan: pan(), tilt: tilt() }));
     } catch (e) {
       showToast((e as Error).message, true);
     }
@@ -24,11 +25,11 @@ export function LookAt() {
 
   return (
     <section>
-      <h2>Look-at</h2>
+      <h2>{t("lookat.title")}</h2>
       <PosePad />
       <div class="grid grid-2" style="margin-top:12px">
         <label>
-          Pan: <span>{pan()}°</span>
+          {t("lookat.pan")} <span>{pan()}°</span>
           <input
             type="range"
             min={-60}
@@ -40,7 +41,7 @@ export function LookAt() {
           />
         </label>
         <label>
-          Tilt: <span>{tilt()}°</span>
+          {t("lookat.tilt")} <span>{tilt()}°</span>
           <input
             type="range"
             min={-30}
@@ -52,10 +53,7 @@ export function LookAt() {
           />
         </label>
       </div>
-      <small>
-        Drag the pad for a quick aim; sliders POST on release for fine tweaks. Holds for 30 s. Dashed
-        outline shows the servo's actual position when available.
-      </small>
+      <small>{t("lookat.hint")}</small>
     </section>
   );
 }

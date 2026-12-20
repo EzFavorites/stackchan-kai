@@ -46,8 +46,8 @@
   --face-accent: #f08080;
 
   /* ─── Typography ─────────────────────────────────────────────── */
-  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, "Roboto Mono", monospace;
-  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, "Roboto Mono", "PingFang SC", "Noto Sans CJK SC", monospace;
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
 
   /* Modular scale rooted at 14 px body (1.143 ratio). */
   --text-2xs: 10px;

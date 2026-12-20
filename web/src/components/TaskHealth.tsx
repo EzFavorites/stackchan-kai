@@ -1,6 +1,7 @@
 import { For, Show, createSignal, onCleanup, onMount } from "solid-js";
 import type { TasksSnapshot } from "../types";
 import { showToast } from "../store";
+import { t } from "../i18n";
 
 const POLL_MS = 5000;
 
@@ -14,7 +15,7 @@ export function TaskHealth() {
       if (!res.ok) return;
       setData((await res.json()) as TasksSnapshot);
     } catch (e) {
-      showToast(`/tasks: ${(e as Error).message}`, true);
+      showToast(t("toast.tasks", { msg: (e as Error).message }), true);
     }
   };
 
@@ -28,8 +29,8 @@ export function TaskHealth() {
 
   return (
     <section>
-      <h2>Task health</h2>
-      <Show when={data()} fallback={<small>waiting for first watchdog window…</small>}>
+      <h2>{t("tasks.title")}</h2>
+      <Show when={data()} fallback={<small>{t("tasks.waiting")}</small>}>
         {(s) => (
           <>
             <dl class="row">
@@ -39,13 +40,13 @@ export function TaskHealth() {
                     <dt>{ch.name}</dt>
                     <dd>
                       <span class={`dot ${ch.stale ? "bad" : "ok"}`} style="display:inline-block;margin-right:6px" />
-                      {ch.delta} / ≥{ch.min_per_window} beats
+                      {t("tasks.beats", { delta: ch.delta, min: ch.min_per_window })}
                     </dd>
                   </>
                 )}
               </For>
             </dl>
-            <small>Window: {s().window_ms} ms. Stale = below the cadence-derived minimum.</small>
+            <small>{t("tasks.window", { ms: s().window_ms })}</small>
           </>
         )}
       </Show>

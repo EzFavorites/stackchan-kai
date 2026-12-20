@@ -1,5 +1,6 @@
 import { Show, createMemo, createSignal } from "solid-js";
 import { postJson } from "../auth";
+import { t } from "../i18n";
 import { showToast, snapshot } from "../store";
 
 const PAN_RANGE = 60;
@@ -49,7 +50,7 @@ export function PosePad() {
   const send = async (p: Pos) => {
     try {
       await postJson("/look-at", { pan_deg: p.pan, tilt_deg: p.tilt, hold_ms: HOLD_MS });
-      showToast(`look-at ${p.pan}°, ${p.tilt}°`);
+      showToast(t("toast.lookat", { pan: p.pan, tilt: p.tilt }));
     } catch (e) {
       showToast((e as Error).message, true);
     }
@@ -96,7 +97,7 @@ export function PosePad() {
         onPointerUp={onPointerUp}
         onPointerCancel={onPointerUp}
         role="application"
-        aria-label="Head look-at pad"
+        aria-label={t("posepad.aria")}
       >
         <rect x={0} y={0} width={PAD_W} height={PAD_H} class="pad-bg" />
 
@@ -136,13 +137,15 @@ export function PosePad() {
           <circle cx={cmdXY().x} cy={cmdXY().y} r={11} class="pad-cmd-halo" />
         </g>
 
-        <text x={8} y={16} class="pad-label">PAN</text>
+        <text x={8} y={16} class="pad-label">{t("posepad.pan")}</text>
         <text x={PAD_W - 8} y={16} class="pad-label pad-label-r">
           {commanded().pan}°
         </text>
-        <text x={8} y={PAD_H - 8} class="pad-label">TILT {commanded().tilt}°</text>
+        <text x={8} y={PAD_H - 8} class="pad-label">
+          {t("posepad.tilt")} {commanded().tilt}°
+        </text>
       </svg>
-      <button type="button" class="pad-center" onClick={center}>Center</button>
+      <button type="button" class="pad-center" onClick={center}>{t("posepad.center")}</button>
     </div>
   );
 }

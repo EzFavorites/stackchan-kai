@@ -1,6 +1,7 @@
 import { For, createSignal } from "solid-js";
 import { postJson } from "../auth";
 import { showToast } from "../store";
+import { t, wireButton, wireLabel } from "../i18n";
 
 const PHRASES = [
   "wake_chirp",
@@ -26,7 +27,7 @@ export function Speak() {
     setBusy(true);
     try {
       await postJson("/speak", { phrase: phrase(), locale: locale() });
-      showToast(`speak ${phrase()} (${locale()})`);
+      showToast(t("toast.speak", { phrase: wireLabel("phrase", phrase()), locale: locale() }));
     } catch (e) {
       showToast((e as Error).message, true);
     } finally {
@@ -36,24 +37,24 @@ export function Speak() {
 
   return (
     <section>
-      <h2>Speak</h2>
+      <h2>{t("speak.title")}</h2>
       <div class="grid grid-2">
         <label>
-          Phrase
+          {t("speak.phrase")}
           <select
             onChange={(e) => setPhrase(e.currentTarget.value as (typeof PHRASES)[number])}
           >
             <For each={PHRASES}>
               {(p) => (
                 <option value={p} selected={p === phrase()}>
-                  {p}
+                  {wireButton("phrase", p)}
                 </option>
               )}
             </For>
           </select>
         </label>
         <label>
-          Locale
+          {t("speak.locale")}
           <select
             onChange={(e) => setLocale(e.currentTarget.value as (typeof LOCALES)[number])}
           >
@@ -76,10 +77,10 @@ export function Speak() {
           aria-disabled={busy()}
           onClick={send}
         >
-          Speak
+          {t("speak.button")}
         </button>
       </div>
-      <small>Phrases bake into firmware as PCM clips. SFX chirps fall back to the same locale either way.</small>
+      <small>{t("speak.hint")}</small>
     </section>
   );
 }

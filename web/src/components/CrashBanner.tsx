@@ -1,5 +1,6 @@
 import { Show, createSignal, onMount } from "solid-js";
 import { authedFetch } from "../auth";
+import { t } from "../i18n";
 import { showToast } from "../store";
 
 // Top-of-dashboard banner that surfaces the firmware's most recent
@@ -36,7 +37,7 @@ export function CrashBanner() {
         throw new Error(`${res.status}: ${text || res.statusText}`);
       }
       setBody(null);
-      showToast("crash log cleared");
+      showToast(t("toast.crash.cleared"));
     } catch (e) {
       showToast(e instanceof Error ? e.message : String(e), true);
     }
@@ -55,9 +56,9 @@ export function CrashBanner() {
         }}
       >
         <div style={{ display: "flex", "justify-content": "space-between", gap: "8px" }}>
-          <strong>Previous boot crashed</strong>
+          <strong>{t("crash.title")}</strong>
           <button type="button" onClick={() => void dismiss()}>
-            Dismiss
+            {t("crash.dismiss")}
           </button>
         </div>
         <pre

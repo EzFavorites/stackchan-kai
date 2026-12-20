@@ -2,6 +2,7 @@ import { For, createSignal } from "solid-js";
 import { postJson } from "../auth";
 import { resetEmotion } from "../actions";
 import { showToast } from "../store";
+import { t, wireLabel, wireButton } from "../i18n";
 
 // Wire-string vocabulary mirrors `Emotion::wire_str` in
 // `crates/stackchan-core/src/emotion.rs`. Order is the reading order in
@@ -30,7 +31,12 @@ export function Emotion() {
   const send = async (emotion: string) => {
     try {
       await postJson("/emotion", { emotion, hold_ms: holdSec() * 1000 });
-      showToast(`emotion → ${emotion} (${holdSec()}s)`);
+      showToast(
+        t("toast.emotion", {
+          name: wireLabel("emotion", emotion),
+          sec: holdSec(),
+        }),
+      );
     } catch (e) {
       showToast((e as Error).message, true);
     }
@@ -38,12 +44,12 @@ export function Emotion() {
 
   return (
     <section>
-      <h2>Emotion</h2>
+      <h2>{t("emotion.title")}</h2>
       <div class="btn-row">
         <For each={EMOTIONS}>
           {(name) => (
             <button onClick={() => send(name)} data-emotion={name}>
-              {name.charAt(0).toUpperCase() + name.slice(1)}
+              {wireButton("emotion", name)}
             </button>
           )}
         </For>
@@ -53,11 +59,11 @@ export function Emotion() {
           onClick={resetEmotion}
           data-shortcut="reset"
         >
-          Reset
+          {t("emotion.reset")}
         </button>
       </div>
       <div style="margin-top:8px;font-size:12px;color:var(--muted)">
-        <span>Hold: {holdSec()} s</span>
+        <span>{t("emotion.hold", { sec: holdSec() })}</span>
         <div class="btn-row" style="margin-top:4px">
           <For each={HOLD_PRESETS_S}>
             {(v) => (
@@ -66,15 +72,13 @@ export function Emotion() {
                 onClick={() => setHoldSec(v)}
                 style={holdSec() === v ? "border-color:var(--accent)" : ""}
               >
-                {v}s
+                {t("emotion.hold-sec", { v })}
               </button>
             )}
           </For>
         </div>
       </div>
-      <small>
-        Keys 1-9 + 0 + Q/W/E fire the emotion at the configured hold; R resets, M toggles mute.
-      </small>
+      <small>{t("emotion.hint")}</small>
     </section>
   );
 }

@@ -40,6 +40,7 @@ src/
   types.ts                  - AvatarSnapshot / Settings shapes
   auth.ts                   - localStorage Bearer token + authedFetch wrapper
   store.ts                  - Solid signals: snapshot, conn, toast
+  i18n.ts                   - UI locale (en/zh): t(), wire-vocabulary labels, persistence
   components/
     Sidebar.tsx             - section nav, brand, link status
     StatusBar.tsx           - sticky telemetry strip (face + emotion + pose + battery + wifi + audio)
@@ -61,6 +62,20 @@ collapses to a horizontal scrolling strip.
 
 Hotkeys: `1-9 0 q w e` set emotion, `r` resets, `m` toggles mute, `g <s/b/m/v/y/d/c>`
 jumps between sections, `?` opens the shortcut overlay, `Esc` closes.
+
+## Language
+
+The sidebar's language toggle switches the dashboard between English and 中文.
+The choice is saved in `localStorage` (`stackchan-locale`) and restored on load;
+with nothing saved the page follows `navigator.language` (a `zh*` locale picks
+Chinese). Copy lives in `src/i18n.ts`, and `document.documentElement.lang`
+tracks the choice (`zh-CN` / `en`) so the CJK typography overrides apply.
+
+Only rendering is translated: wire strings — `POST` bodies, `data-*` attributes,
+`<option value>`, emotion / mood / palette / motion ids — reach the firmware
+unchanged. This is a separate axis from the Speak card's `locale` select, which
+is the firmware *speech* locale (`en` / `ja`, backed by baked PCM under
+`crates/stackchan-tts/assets/`).
 
 ## Output
 

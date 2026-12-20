@@ -187,6 +187,41 @@ a {
   background: var(--surface);
 }
 
+/* Locale picker: two flat toggles under the rail, no uppercase shout. */
+.lang-switch {
+  display: flex;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-top: 1px solid var(--border);
+}
+
+.lang-option {
+  flex: 1;
+  padding: var(--space-2) var(--space-3);
+  font: 500 var(--text-xs) / 1 var(--font-sans);
+  letter-spacing: var(--tracking-tight);
+  color: var(--fg-muted);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition:
+    background var(--transition-fast),
+    color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.lang-option:hover {
+  background: var(--surface-3);
+  color: var(--fg);
+}
+
+.lang-option.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--fg);
+}
+
 .sidebar-foot {
   padding: var(--space-5) var(--space-3);
   border-top: 1px solid var(--border);
@@ -1063,4 +1098,38 @@ small {
   .content { padding: var(--space-7) var(--space-7) 60px; }
 
   .kbd-panel { padding: var(--space-10) var(--space-10); min-width: 0; }
+}
+
+/* ─── Chinese typography ──────────────────────────────────────────
+   The HUD look leans on uppercase + wide tracking, both of which do
+   nothing useful for Han glyphs (and hurt: mono CJK fallback renders
+   them at double width, so tracking compounds). CJK needs no letter
+   spacing at all — drop the transforms, tighten the tracking. The
+   document language is written `zh-CN`, so match the prefix. */
+[lang^="zh"] .page-title,
+[lang^="zh"] section h2,
+[lang^="zh"] .row dt,
+[lang^="zh"] label,
+[lang^="zh"] .stat-label,
+[lang^="zh"] .tl-kind,
+[lang^="zh"] .listen-reply-label,
+[lang^="zh"] .kbd-panel h3 {
+  text-transform: none;
+}
+
+[lang^="zh"] .page-title {
+  letter-spacing: var(--tracking-wide);
+}
+
+[lang^="zh"] section h2,
+[lang^="zh"] .kbd-panel h3,
+[lang^="zh"] .tl-kind,
+[lang^="zh"] .listen-reply-label {
+  letter-spacing: var(--tracking-base);
+}
+
+[lang^="zh"] .row dt,
+[lang^="zh"] label,
+[lang^="zh"] .stat-label {
+  letter-spacing: 0;
 }

@@ -1,5 +1,6 @@
 import { For, createSignal } from "solid-js";
 import { postJson } from "../auth";
+import { t, wireButton, wireLabel } from "../i18n";
 import { showToast } from "../store";
 
 // Wire-string vocabulary mirrors `Palette::wire_str` in
@@ -15,7 +16,7 @@ export function Palette() {
     try {
       await postJson("/palette", { palette });
       setSelected(palette);
-      showToast(`palette → ${palette}`);
+      showToast(t("toast.palette", { name: wireLabel("palette", palette) }));
     } catch (e) {
       showToast(e instanceof Error ? e.message : String(e), true);
     }
@@ -23,7 +24,7 @@ export function Palette() {
 
   return (
     <section>
-      <h2>Palette</h2>
+      <h2>{t("palette.title")}</h2>
       <div class="btn-row">
         <For each={PALETTES}>
           {(name) => (
@@ -32,15 +33,12 @@ export function Palette() {
               style={selected() === name ? "border-color:var(--accent)" : ""}
               data-palette={name}
             >
-              {name.charAt(0).toUpperCase() + name.slice(1)}
+              {wireButton("palette", name)}
             </button>
           )}
         </For>
       </div>
-      <small>
-        Swaps the avatar's skin / eye / mouth colours at runtime. Persists across reboots via the
-        runtime store and wins over the System page's boot appearance pin.
-      </small>
+      <small>{t("palette.hint")}</small>
     </section>
   );
 }

@@ -1,4 +1,5 @@
 import { authedFetch } from "../auth";
+import { t } from "../i18n";
 import { showToast } from "../store";
 
 async function postRaw(path: string, body?: string): Promise<void> {
@@ -16,28 +17,26 @@ async function postRaw(path: string, body?: string): Promise<void> {
 
 export function Recovery() {
   const restart = async () => {
-    if (!confirm("Soft-reset the device? Active SSE connections will drop and reconnect.")) {
+    if (!confirm(t("recovery.confirm.restart"))) {
       return;
     }
     try {
       await postRaw("/restart");
-      showToast("device rebooting…");
+      showToast(t("toast.restart"));
     } catch (e) {
       showToast((e as Error).message, true);
     }
   };
 
   const factoryReset = async () => {
-    const phrase = prompt(
-      'Factory reset wipes STACKCHAN.RON, BLE bonds, and the camera capture, then reboots.\n\nType "erase" to confirm.',
-    );
+    const phrase = prompt(t("recovery.confirm.factory"));
     if (phrase !== "erase") {
-      if (phrase != null) showToast("factory-reset cancelled", true);
+      if (phrase != null) showToast(t("toast.factory.cancelled"), true);
       return;
     }
     try {
       await postRaw("/factory-reset", JSON.stringify({ confirm: "erase" }));
-      showToast("device wiping + rebooting…");
+      showToast(t("toast.factory.wiping"));
     } catch (e) {
       showToast((e as Error).message, true);
     }
@@ -45,10 +44,10 @@ export function Recovery() {
 
   return (
     <section>
-      <h2>Recovery</h2>
+      <h2>{t("recovery.title")}</h2>
       <div class="btn-row">
         <button type="button" onClick={restart}>
-          Restart
+          {t("recovery.restart")}
         </button>
         <button
           type="button"
@@ -56,15 +55,10 @@ export function Recovery() {
           onClick={factoryReset}
           style="margin-left:auto"
         >
-          Factory reset…
+          {t("recovery.factory")}
         </button>
       </div>
-      <small>
-        Both routes always require an authenticated bearer token, even when
-        global auth is disabled — destructive ops opt-in only. Restart soft-
-        resets via esp_hal::system::software_reset; factory-reset additionally
-        wipes STACKCHAN.RON, BONDS.BIN, CAPTURE.565, and the staging files.
-      </small>
+      <small>{t("recovery.hint")}</small>
     </section>
   );
 }

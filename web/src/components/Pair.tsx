@@ -1,6 +1,7 @@
 import { Show, createSignal, onCleanup } from "solid-js";
 import { postJson } from "../auth";
 import { showToast } from "../store";
+import { t } from "../i18n";
 
 const DEFAULT_DURATION_MS = 30_000;
 const TICK_MS = 250;
@@ -27,7 +28,7 @@ export function Pair() {
     try {
       await postJson("/pair", { duration_ms: DEFAULT_DURATION_MS });
       setEndsAt(Date.now() + DEFAULT_DURATION_MS);
-      showToast(`pairing window open for ${DEFAULT_DURATION_MS / 1000}s`);
+      showToast(t("toast.pair.open", { sec: DEFAULT_DURATION_MS / 1000 }));
     } catch (e) {
       showToast((e as Error).message, true);
     } finally {
@@ -37,22 +38,21 @@ export function Pair() {
 
   return (
     <section>
-      <h2>Pair</h2>
+      <h2>{t("pair.title")}</h2>
       <div class="btn-row">
         <button
           type="button"
           onClick={openWindow}
           disabled={isPending() || isOpen()}
         >
-          Open pairing window ({DEFAULT_DURATION_MS / 1000}s)
+          {t("pair.open", { sec: DEFAULT_DURATION_MS / 1000 })}
         </button>
         <Show when={isOpen()}>
-          <span>{Math.ceil(remainingMs() / 1000)}s remaining</span>
+          <span>{t("pair.remaining", { sec: Math.ceil(remainingMs() / 1000) })}</span>
         </Show>
       </div>
       <small>
-        While open, the avatar shows the pairing decorator and accepts new
-        ESP-NOW peer registrations.
+        {t("pair.hint")}
       </small>
     </section>
   );
