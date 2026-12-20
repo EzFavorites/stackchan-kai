@@ -81,6 +81,7 @@ use tracker::{
 };
 
 use crate::board::SharedI2c;
+use crate::sleep;
 
 /// Camera frame width — QVGA (subsampled 1/2 from VGA).
 pub const FRAME_WIDTH: u32 = 320;
@@ -453,6 +454,39 @@ pub async fn run_camera_task(p: CameraPeripherals) -> ! {
     let mut perf_frame_t0 = Instant::now();
 
     loop {
+        // Sleep mode parks the capture loop before the next DMA re-arm:
+        // no capture, no tracker step, no cascade slices and no preview
+        // snapshots while the device is asleep. An in-flight cascade is
+        // cancelled so its scratch slot returns to `cascade_scratch`, and
+        // `last_face` is cleared so no pre-sleep detection leaks into the
+        // wake transition. Sleep is exited by touch / body-touch / button
+        // / HTTP; the render task mirrors that into `STATE_CACHE` within
+        // one 33 ms tick, and this loop polls it every 50 ms.
+        if sleep::is_sleeping() {
+            if let Some(scan) = pending_cascade.take() {
+                let (scratch, _) = scan.into_parts();
+                cascade_scratch = Some(scratch);
+            }
+            last_face = None;
+            cascade_phase = 0;
+            defmt::info!("camera: sleep — capture parked");
+            while sleep::is_sleeping() {
+                Timer::after(Duration::from_millis(50)).await;
+            }
+            // Fresh timing window: never charge the sleep gap to the
+            // tracker's `dt_ms` or to the 32-frame `frame_ms` average.
+            last_step_at = Instant::now();
+            perf_frames = 0;
+            perf_tracker_us = 0;
+            perf_copy_us = 0;
+            perf_cascade_us = 0;
+            perf_cascade_n = 0;
+            perf_cascade_slices = 0;
+            perf_cascade_slice_max_us = 0;
+            perf_frame_t0 = Instant::now();
+            defmt::info!("camera: wake — resuming capture");
+        }
+
         // Pick the buffer to fill on this iteration; the OTHER one
         // holds the most-recently-completed frame the render task is
         // (probably) reading. We use `Option::take()` so the slot

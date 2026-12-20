@@ -31,6 +31,15 @@
 //! decorator overlay, acknowledgement chirp. Both the local and
 //! operator paths converge on this one signal.
 //!
+//! Detection is gated ("listen only while silent") while
+//! [`crate::sleep::is_sleeping`] holds or while
+//! [`crate::audio::AUDIO_TX_PLAYING`] is set plus
+//! [`crate::audio::TX_GATE_TAIL_MS`] (our own speech must not be
+//! recognised as a wake word; barge-in is not supported). Gated
+//! frames are still drained from the pubsub so the backpressured
+//! publisher never stalls, and the framer is reset so audio from
+//! opposite sides of a gate is never combined into one chunk.
+//!
 //! The models ship inside the firmware: `esp_sr_sys` links the
 //! official packed `srmodels.bin` registry (`wn9_hiesp` and
 //! `wn9_xiaotexiaote_tts2` — the two wake-word models), and
@@ -54,8 +63,9 @@ use ember_esp_sr::{ModelList, WakeNet, WakeNetMode, WakeNetState};
 use stackchan_core::RemoteCommand;
 use static_cell::StaticCell;
 
-use crate::audio::AUDIO_FRAME_PUBSUB;
+use crate::audio::{AUDIO_FRAME_PUBSUB, AUDIO_TX_PLAYING, TX_GATE_TAIL_MS};
 use crate::net::http::enqueue_remote_command;
+use crate::sleep;
 
 /// Listen-window duration emitted on each wake fire. Matches the
 /// operator-initiated `POST /listen` default so the two paths
@@ -115,6 +125,13 @@ impl AlignedFramer {
             chunk: AlignedChunk([0; WAKE_CHUNK_SAMPLES]),
             filled: 0,
         }
+    }
+
+    /// Discards any partially accumulated chunk so the next detection
+    /// starts on a fresh chunk boundary (audio before/after a gate must
+    /// never be stitched into one 32 ms chunk).
+    const fn reset(&mut self) {
+        self.filled = 0;
     }
 
     /// Feeds samples, invoking `on_chunk` once per completed aligned chunk.
@@ -210,6 +227,10 @@ pub async fn wake_word_task(enabled: bool, model: heapless::String<32>) -> ! {
     let mut perf_msgs: u32 = 0;
     let mut perf_wait_us: u64 = 0;
     let mut perf_wait_max_us: u64 = 0;
+    let mut perf_gated_frames: u32 = 0;
+    // Speaker tail deadline: set while `AUDIO_TX_PLAYING` is observed and
+    // kept for `TX_GATE_TAIL_MS` after the last playing frame.
+    let mut tx_gate_until: Option<Instant> = None;
 
     defmt::info!("wake-word: loop start");
     loop {
@@ -224,29 +245,47 @@ pub async fn wake_word_task(enabled: bool, model: heapless::String<32>) -> ! {
         match wait_res {
             WaitResult::Message(frame) => {
                 perf_msgs += 1;
-                framer.push(&frame.samples, |chunk| {
-                    let t0 = Instant::now();
-                    let r = wakenet.0.detect(chunk);
-                    let dt = t0.elapsed().as_micros();
-                    perf_detect_us += dt;
-                    if dt > perf_detect_max_us {
-                        perf_detect_max_us = dt;
-                    }
-                    perf_chunks += 1;
-                    match r {
-                    Ok(WakeNetState::Detected) => {
-                        detected = true;
-                        defmt::info!("wake-word: DETECTED (frame sequence={=u32})", frame.sequence);
-                    }
-                    Ok(WakeNetState::ChannelVerified) => {
-                        channel_verified += 1;
-                    }
-                    Ok(WakeNetState::NotDetected) => {}
-                    Err(e) => {
-                        defmt::warn!("wake-word: detect failed ({:?})", defmt::Debug2Format(&e));
-                    }
-                    }
-                });
+                let now = Instant::now();
+                if AUDIO_TX_PLAYING.load(core::sync::atomic::Ordering::Relaxed) {
+                    tx_gate_until = Some(now + Duration::from_millis(TX_GATE_TAIL_MS));
+                }
+                let tx_tail = tx_gate_until.is_some_and(|t| now < t);
+                // Listen-only-while-silent policy: skip detection while our
+                // own clip plays through the speaker (plus the tail window
+                // the mic picks up) and while sleep mode is active (sleep is
+                // exited by touch / button / HTTP, never by the wake word).
+                // Every frame is still drained from the pubsub so the
+                // backpressured publisher never stalls; `framer.reset()`
+                // drops any partial chunk so pre/post-gate audio is never
+                // stitched together.
+                if tx_tail || sleep::is_sleeping() {
+                    perf_gated_frames += 1;
+                    framer.reset();
+                } else {
+                    framer.push(&frame.samples, |chunk| {
+                        let t0 = Instant::now();
+                        let r = wakenet.0.detect(chunk);
+                        let dt = t0.elapsed().as_micros();
+                        perf_detect_us += dt;
+                        if dt > perf_detect_max_us {
+                            perf_detect_max_us = dt;
+                        }
+                        perf_chunks += 1;
+                        match r {
+                        Ok(WakeNetState::Detected) => {
+                            detected = true;
+                            defmt::info!("wake-word: DETECTED (frame sequence={=u32})", frame.sequence);
+                        }
+                        Ok(WakeNetState::ChannelVerified) => {
+                            channel_verified += 1;
+                        }
+                        Ok(WakeNetState::NotDetected) => {}
+                        Err(e) => {
+                            defmt::warn!("wake-word: detect failed ({:?})", defmt::Debug2Format(&e));
+                        }
+                        }
+                    });
+                }
                 // Throttled progress probe: one line per 100 frames (~2 s @
                 // 50 frames/s). Reports the cumulative ChannelVerified count
                 // so a stalled detector is distinguishable from a live one.
@@ -254,7 +293,7 @@ pub async fn wake_word_task(enabled: bool, model: heapless::String<32>) -> ! {
                     let avg_us = if perf_chunks == 0 { 0 } else { perf_detect_us / u64::from(perf_chunks) };
                     let msg_n = perf_msgs.max(1);
                     defmt::info!(
-                        "wake-word: consuming audio seq={=u32} channel_verified={=u32} detect_us_avg={=u64} detect_max_us={=u64} chunks={=u32} detect_total_us={=u64} msgs={=u32} wait_us_avg={=u64} wait_max_us={=u64}",
+                        "wake-word: consuming audio seq={=u32} channel_verified={=u32} detect_us_avg={=u64} detect_max_us={=u64} chunks={=u32} detect_total_us={=u64} msgs={=u32} wait_us_avg={=u64} wait_max_us={=u64} gated={=u32}",
                         frame.sequence,
                         channel_verified,
                         avg_us,
@@ -264,6 +303,7 @@ pub async fn wake_word_task(enabled: bool, model: heapless::String<32>) -> ! {
                         perf_msgs,
                         perf_wait_us / u64::from(msg_n),
                         perf_wait_max_us,
+                        perf_gated_frames,
                     );
                     perf_detect_us = 0;
                     perf_detect_max_us = 0;
@@ -271,6 +311,7 @@ pub async fn wake_word_task(enabled: bool, model: heapless::String<32>) -> ! {
                     perf_msgs = 0;
                     perf_wait_us = 0;
                     perf_wait_max_us = 0;
+                    perf_gated_frames = 0;
                 }
                 if !detected || next_fire_after.is_some_and(|t| Instant::now() < t) {
                     continue;
