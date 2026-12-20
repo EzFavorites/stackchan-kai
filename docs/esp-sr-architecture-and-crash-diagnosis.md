@@ -716,3 +716,30 @@ tmux kill-session -t scfmr
   - 自测：r8 日志按预期 FAIL（watchdog×21、`wait_max_us=555 ms`、`draw=36 ms`、`blit=78 ms`、`loop=134 ms`）；合成通过日志 PASS；r9/r8 缺 `cascade_slice_max_us`/`imu: perf` 时正确 skipped。
 - **门禁**：`cargo +esp clippy --release -- -D warnings` 通过；`just build-firmware` 成功；`cargo test --workspace --exclude stackchan-firmware --all-features` 全通过（65 个 test binary）。
 - **明日验证补充项（在 §15.5 清单之上）**：r12 日志中核对 `camera: sleep/wake`、`wake-word` 的 `gated` 字段；用 `POST /sleep`+触摸唤醒实测睡眠/唤醒；播放 TTS/提示音时确认不自唤醒且播放结束后可再唤醒；`just verify-perf` 对 r11/r12 日志的通过情况。
+
+### 15.7 r13（2026-12-21 07:30）：拆解 LCD blit 构成探针 + per-band 脏带 blit（未上板）
+
+- **背景**：r9 实测 `render: perf` 的 `blit_us_avg≈68 ms`，而全帧 153 600 B 在 40 MHz 下的理论下限为 153600×8/40 MHz = 30.72 ms。此前分带 blit 每带后固定 `Timer::after(1ms)`（全帧 11 次），像素打包、mipidsi CASET/RASET/RAMWR 窗口命令、驱动/flush 开销、让出后等待调度各占多少并无数据。本轮同时做两件事：(1) 给 blit 路径加分解探针；(2) 把“单 bbox 脏区”改为与 blit 带对齐的 per-band 脏区，干净带跳过、脏带横向收窄。
+- **探针（`crates/stackchan-firmware/src/main.rs`）**
+  - `TimedSpiDevice<D>` 包裹 `RefCellDevice<'static, Spi<'static, Blocking>, Output<'static>, Delay>` 并进入 `LcdDisplay` 类型别名；其 `SpiDevice::transaction` 用 `AtomicU32` 累加阻塞耗时（µs）与事务计数。`blit_banded` 开头清零、末尾读取；仅 render 任务（core 0）驱动该设备，relaxed 原子足够，µs 上限覆盖单次 blit。
+  - `blit_banded -> BlitOutcome { ok, stats: BlitStats { bands, bytes, active_us, yield_us, spi_us, spi_txn } }`：`active_us` 为各带 `fill_contiguous` 墙钟之和（像素转换/打包 + 窗口命令 + SPI 数据事务）；`spi_us` 为其中真正阻塞在 `SpiDevice::transaction` 的部分；`yield_us` 为带间 `Timer::after(1ms).await` 的墙钟（含被重新调度的等待）。调用方 `blit_us_avg ≈ active_us + yield_us`。
+  - `render: perf` 行尾追加 `blit_active_us_avg`、`blit_spi_us_avg`、`blit_yield_us_avg`、`blit_bands_avg`、`blit_bytes_avg`、`blit_txn_avg`（30 帧窗口内每次 blit 均值）。判读口径：
+    - `blit_spi_us_avg` 对比 `blit_bytes_avg × 8 / 40 MHz`（= bytes/5 µs）：差值即 SPI 驱动、CS 翻转与 flush 开销；
+    - `blit_active_us_avg − blit_spi_us_avg` = 4 KiB 批缓冲的像素迭代/打包与窗口命令前后的非总线时间；
+    - `blit_yield_us_avg` = 带间让出的真实代价（若远大于 让出次数×1 ms，说明主要花在等调度）；
+    - `blit_bands_avg` / `blit_bytes_avg` 验证脏带收敛（全帧基准 12 带 / 153 600 B）。
+- **per-band 脏区纯逻辑（`crates/stackchan-core/src/bands.rs`，core 根导出 `DirtyBands`、`BAND_ROWS=20`、`BAND_COUNT=12`、`CANVAS_WIDTH=320`、`CANVAS_HEIGHT=240`）**
+  - `DirtyBands` 持有 12 个半开 x-span `(min_x, max_x)`（`min>=max` 为空）；`mark_rect` 裁剪到画布后把与 y 范围相交的每个带拓宽；`union` 逐带取并集；`band(i)` 返回带 span；另有 `EMPTY`/`is_empty`/`dirty_band_count`。
+  - 宿主单测 6 个（`cargo test -p stackchan-core bands`）：空状态、跨带标记、同带拓宽、四边裁剪及零面积/画布外忽略、逐带 union、稀疏脏区（顶部双眼+底部嘴）不会扩张成整帧 bbox。
+- **Framebuffer 改用 per-band（`crates/stackchan-firmware/src/framebuffer.rs`）**
+  - `dirty: DirtyBands` 取代 `Option<DirtyRect>`；`mark_pixel`/`mark_rect` 委托核心逻辑；`dirty_bands()`（const fn）取代 `dirty_bounds()`；移除 `DirtyRect` 与 `dirty_bounds`。
+  - `clear()`：同背景时按带只回填脏 x-span（行范围覆盖该带 20 行，对已是背景的像素幂等）；背景色变化仍整屏填充并置 `last_clear_full=true`。不变量不变：脏 span 之外恒等于背景。
+  - 编译期断言 `WIDTH == CANVAS_WIDTH && HEIGHT == CANVAS_HEIGHT`，防止画布尺寸与带表漂移。
+- **blit/render 接线（`main.rs`）**
+  - `BlitSource::Avatar { pixels, bands: Option<DirtyBands> }`；`blit_banded` 按 12 个 20 行带遍历：`bands=None`（首帧、camera→avatar、背景色变化、上次失败）推整带全宽；`Some(bands)` 只推有脏 span 的带并把矩形 x 收窄到 span。带间让出挪到“已推过至少一带后、推下一带前”，干净带不再产生 1 ms sleep。
+  - `render_task`：`last_dirty: DirtyBands::EMPTY`；每帧 `current_dirty = fb.dirty_bands()`，推送集合 `last_dirty.union(current_dirty)`；成功后 `last_dirty = current_dirty`，失败或切 camera 模式分别重置为 `EMPTY`。相机模式仍整帧 `BlitSource::Camera`，不计入 avatar perf 累加（与原行为一致）。
+- **预期与边界**
+  - 全帧字节数与让出次数不变（探针给出精确构成）；稀疏变化帧（眨眼/嘴型/眼角微动集中在少数带）字节数与让出次数按带显著下降。带内稀疏脏区仍合并为单个 x-span（如双眼同在带 0 时 x 跨到该带左右眼角之间），属于 20 行带的既定粒度。
+  - 回归重点：toast/passkey 叠加层出现与消失、palette 背景切换、camera↔avatar 切换、blit 失败后的整帧恢复均不得有残影/闪烁；`clear` 回填 20 行整带 x 范围需保持背景幂等。
+- **门禁**：`cargo test -p stackchan-core bands` 6 passed；`cargo test --workspace --exclude stackchan-firmware --all-features` 65 个 test result ok；`cargo +esp clippy --release -- -D warnings` 通过（仅既有 `unknown_lints: clippy::assert_is_empty` 警告）；`just build-firmware` 成功；改动文件 `rustfmt --edition 2024 --check` 干净；`check-perf.sh` 用含新字段的合成日志验证仍 PASS。
+- **明日上板验证（r13，USB 恢复后）**：在 danio 工作树执行 `SCFMR_LOG=/tmp/scfmr-r13.log just fmr-agent` soak ≥100 s；`just verify-boot`、`just verify-perf`；读取 `render: perf` 新字段并核对 `blit_bytes_avg/5 ≈ blit_spi_us_avg`、`blit_active_us_avg − blit_spi_us_avg`、`blit_yield_us_avg` 与 `blit_bands_avg`；对比 r12↔r13 的 `blit_us_avg`/`loop_ms_avg`/`imu: perf`/`head`/`wake-word wait_max_us`；目视回归所有叠加层与模式切换。
