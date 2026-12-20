@@ -321,15 +321,11 @@ pub fn render_settings_json(config: &Config, redact_secrets: bool) -> Result<Str
         ",\"wake_word_enabled\":{}",
         config.behavior.wake_word_enabled
     );
-    let _ = write!(
-        out,
-        ",\"wake_word_threshold\":{}",
-        config.behavior.wake_word_threshold
-    );
-    let _ = write!(
-        out,
-        ",\"wake_word_arena_kib\":{}",
-        config.behavior.wake_word_arena_kib
+    out.push(',');
+    push_string_field(
+        &mut out,
+        "wake_word_model",
+        &config.behavior.wake_word_model,
     );
     out.push(',');
     push_string_field(&mut out, "persona_name", &config.behavior.persona_name);
@@ -928,8 +924,7 @@ impl<'a> Parser<'a> {
         let mut agent_sidecar_token: Option<String> = None;
         let mut follower_leader_hostname: Option<String> = None;
         let mut wake_word_enabled: Option<bool> = None;
-        let mut wake_word_threshold: Option<i8> = None;
-        let mut wake_word_arena_kib: Option<u32> = None;
+        let mut wake_word_model: Option<String> = None;
         let mut persona_name: Option<String> = None;
         let mut voicevox_url: Option<String> = None;
         let mut voicevox_speaker_id: Option<u16> = None;
@@ -1016,17 +1011,23 @@ impl<'a> Parser<'a> {
                     }
                     wake_word_enabled = Some(self.parse_bool()?);
                 }
-                "wake_word_threshold" => {
-                    if wake_word_threshold.is_some() {
-                        return Err(bare_err("duplicate behavior field", "wake_word_threshold"));
+                "wake_word_model" => {
+                    if wake_word_model.is_some() {
+                        return Err(bare_err("duplicate behavior field", "wake_word_model"));
                     }
-                    wake_word_threshold = Some(self.parse_i8()?);
+                    wake_word_model = Some(self.parse_string()?);
+                }
+                // Legacy keys from the TFLM-era schema. Still present in
+                // bodies built against firmware ≤ 0.116; a hard parse
+                // failure would turn every dashboard save into a 4xx.
+                // Parse and discard; the render side no longer emits
+                // them, so the next `GET /settings` round-trip drops
+                // them from the client's view too.
+                "wake_word_threshold" => {
+                    let _ = self.parse_i8()?;
                 }
                 "wake_word_arena_kib" => {
-                    if wake_word_arena_kib.is_some() {
-                        return Err(bare_err("duplicate behavior field", "wake_word_arena_kib"));
-                    }
-                    wake_word_arena_kib = Some(self.parse_u32()?);
+                    let _ = self.parse_u32()?;
                 }
                 "persona_name" => {
                     if persona_name.is_some() {
@@ -1070,8 +1071,7 @@ impl<'a> Parser<'a> {
             agent_sidecar_token: agent_sidecar_token.unwrap_or_default(),
             follower_leader_hostname: follower_leader_hostname.unwrap_or_default(),
             wake_word_enabled: wake_word_enabled.unwrap_or(false),
-            wake_word_threshold: wake_word_threshold.unwrap_or(100),
-            wake_word_arena_kib: wake_word_arena_kib.unwrap_or(64),
+            wake_word_model: wake_word_model.unwrap_or_default(),
             persona_name: persona_name.unwrap_or_default(),
             voicevox_url: voicevox_url.unwrap_or_default(),
             voicevox_speaker_id: voicevox_speaker_id.unwrap_or(1),
@@ -1415,8 +1415,7 @@ mod tests {
                 agent_sidecar_token: "sk-sidecar-secret-1234".to_string(),
                 follower_leader_hostname: "kitchen-cat".to_string(),
                 wake_word_enabled: true,
-                wake_word_threshold: 95,
-                wake_word_arena_kib: 96,
+                wake_word_model: "wn9_hiesp".to_string(),
                 persona_name: "desk-buddy".to_string(),
                 voicevox_url: "http://192.168.1.50:50021".to_string(),
                 voicevox_speaker_id: 3,
@@ -2050,8 +2049,7 @@ mod tests {
                 agent_sidecar_token: "y".repeat(96),
                 follower_leader_hostname: "kitchen-cat".to_string(),
                 wake_word_enabled: true,
-                wake_word_threshold: -32,
-                wake_word_arena_kib: 128,
+                wake_word_model: "wn9".to_string(),
                 persona_name: "desk-buddy".to_string(),
                 voicevox_url: "http://192.168.100.200:50021".to_string(),
                 voicevox_speaker_id: u16::MAX,
@@ -2085,66 +2083,49 @@ mod tests {
     }
 
     #[test]
-    fn wake_word_threshold_round_trips_negative() {
-        // Confirms `parse_i8` handles the optional leading `-` and
-        // that the render side emits a signed-i8 literal the parser
-        // accepts. The 1.42 fixture sets `wake_word_threshold: -32`
-        // (a sensitive cut-point for a calibrated model); round-trip
-        // through render+parse must preserve the sign.
+    fn wake_word_model_round_trips_custom_value() {
         let input = r#"{
             "wifi":{"ssid":"a","psk":"b","country":"US"},
             "mdns":{"hostname":"x"},
             "time":{"tz":"UTC","sntp_servers":["pool.ntp.org"]},
-            "behavior":{"wake_word_threshold":-32}
+            "behavior":{"wake_word_model":"wn9_xiaotexiaote_tts2"}
         }"#;
         let parsed = parse_settings_json(input).unwrap();
-        assert_eq!(parsed.behavior.wake_word_threshold, -32);
+        assert_eq!(parsed.behavior.wake_word_model, "wn9_xiaotexiaote_tts2");
+        let rendered = render_settings_json(&parsed, false).unwrap();
+        assert!(rendered.contains(r#""wake_word_model":"wn9_xiaotexiaote_tts2""#));
+        assert_eq!(parse_settings_json(&rendered).unwrap(), parsed);
     }
 
     #[test]
-    fn wake_word_arena_kib_round_trips_custom_value() {
-        let input = r#"{
-            "wifi":{"ssid":"a","psk":"b","country":"US"},
-            "mdns":{"hostname":"x"},
-            "time":{"tz":"UTC","sntp_servers":["pool.ntp.org"]},
-            "behavior":{"wake_word_arena_kib":96}
-        }"#;
-        let parsed = parse_settings_json(input).unwrap();
-        assert_eq!(parsed.behavior.wake_word_arena_kib, 96);
-    }
-
-    #[test]
-    fn wake_word_arena_kib_defaults_to_64_when_absent() {
+    fn wake_word_model_defaults_to_empty_when_absent() {
         let input = r#"{
             "wifi":{"ssid":"a","psk":"b","country":"US"},
             "mdns":{"hostname":"x"},
             "time":{"tz":"UTC","sntp_servers":["pool.ntp.org"]}
         }"#;
         let parsed = parse_settings_json(input).unwrap();
-        assert_eq!(parsed.behavior.wake_word_arena_kib, 64);
+        assert_eq!(parsed.behavior.wake_word_model, "");
     }
 
     #[test]
-    fn wake_word_threshold_defaults_to_100_when_absent() {
-        let input = r#"{
-            "wifi":{"ssid":"a","psk":"b","country":"US"},
-            "mdns":{"hostname":"x"},
-            "time":{"tz":"UTC","sntp_servers":["pool.ntp.org"]}
-        }"#;
-        let parsed = parse_settings_json(input).unwrap();
-        assert_eq!(parsed.behavior.wake_word_threshold, 100);
-    }
-
-    #[test]
-    fn wake_word_threshold_rejects_out_of_range() {
+    fn legacy_tflm_wake_word_keys_parse_and_are_dropped() {
+        // Firmware ≤ 0.116 persisted `wake_word_threshold` and
+        // `wake_word_arena_kib`; the WakeNet cutover removed both.
+        // They must still parse (a hard failure would fall back to
+        // `Config::default()` and wipe the stored Wi-Fi) and must not
+        // be re-emitted.
         let input = r#"{
             "wifi":{"ssid":"a","psk":"b","country":"US"},
             "mdns":{"hostname":"x"},
             "time":{"tz":"UTC","sntp_servers":["pool.ntp.org"]},
-            "behavior":{"wake_word_threshold":200}
+            "behavior":{"wake_word_threshold":-32,"wake_word_arena_kib":96}
         }"#;
-        let err = parse_settings_json(input).unwrap_err();
-        assert!(matches!(err, ConfigError::BareParse(_)), "got {err:?}");
+        let parsed = parse_settings_json(input).unwrap();
+        assert_eq!(parsed.behavior.wake_word_model, "");
+        let rendered = render_settings_json(&parsed, false).unwrap();
+        assert!(!rendered.contains("wake_word_threshold"));
+        assert!(!rendered.contains("wake_word_arena_kib"));
     }
 
     #[test]

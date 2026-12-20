@@ -3,7 +3,6 @@ resolver = "2"
 members = [
     "crates/stackchan-core",
     "crates/stackchan-sim",
-    "crates/stackchan-audio-features",
     "crates/stackchan-desktop-protocol",
     "crates/aw88298",
     "crates/axp2101",
@@ -23,13 +22,12 @@ members = [
     "crates/stackchan-tts",
     "crates/stackchan-net",
     "crates/stackchan-firmware",
-    "crates/esp-tflite-micro-sys",
     "xtask",
 ]
+
 default-members = [
     "crates/stackchan-core",
     "crates/stackchan-sim",
-    "crates/stackchan-audio-features",
     "crates/stackchan-desktop-protocol",
     "crates/aw88298",
     "crates/axp2101",
@@ -50,6 +48,12 @@ default-members = [
     "crates/stackchan-net",
 ]
 
+# Local vendored copy of `esp_sr_sys 0.1.0` so the packed model registry
+# ships only the two wake-word models instead of the full 3.3 MiB set
+# (which, together with the firmware's ~1.7 MiB of `.text`, overflows the
+# ESP32-S3's 4 MiB flash-mmap window). See `crates/esp_sr_sys/README.md`.
+[patch.crates-io]
+esp_sr_sys = { path = "crates/esp_sr_sys" }
 [workspace.package]
 # Per-crate `version` is declared literally in each member crate's
 # Cargo.toml — not via `version.workspace = true` — because

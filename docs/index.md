@@ -31,10 +31,9 @@ crates/
 ├── stackchan-sim               # host simulator (FakeClock, Framebuffer, viz binary)
 ├── stackchan-net               # no_std wire formats: RON config, HTTP parsers, MCP, BLE codecs, OTA, …
 ├── stackchan-tts               # no_std + alloc speech surface: SpeechBackend trait + BakedBackend + VoiceVox
-├── stackchan-audio-features    # no_std streaming log-mel frontend for on-device keyword spotting
+├── esp_sr_sys                  # vendored ESP-SR bindings: packed wn9 wake-word models + libwakenet.a
 ├── stackchan-desktop-protocol  # no_std + alloc Claude Desktop Hardware Buddy NUS protocol
 ├── stackchan-firmware          # CoreS3 firmware binary (embassy + esp-rtos)
-├── esp-tflite-micro-sys        # FFI bindings for TFLite-micro + esp-nn (vendored C/C++)
 ├── tracker                     # block-grid motion tracker + Viola–Jones face cascade
 └── driver crates               # axp2101, aw9523, aw88298, bm8563, bmi270, bmm150,
                                 # es7210, ft6336u, gc0308, ir-nec, ltr553, py32,

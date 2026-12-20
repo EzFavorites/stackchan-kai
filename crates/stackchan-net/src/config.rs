@@ -368,8 +368,8 @@ impl Default for EspNowConfig {
 /// Behavioural toggles. Opt-in autonomous beats that aren't part of
 /// the always-on reactive surface.
 ///
-/// Default: every flag `false`, `wake_word_threshold: 100`,
-/// `wake_word_arena_kib: 64`. The boot config doesn't need a
+/// Default: every flag `false`, `wake_word_model: ""` (the firmware
+/// resolves that to `wn9_hiesp`). The boot config doesn't need a
 /// `behavior:` block at all — `serde(default)` on the parent
 /// populates it. Operators opt in by adding the block via
 /// `PUT /settings` or editing `STACKCHAN.RON` directly.
@@ -463,38 +463,22 @@ pub struct BehaviorConfig {
     /// segment.
     pub follower_leader_hostname: String,
     /// When `true`, the firmware runs on-device wake-word
-    /// detection over the ES7210 microphone stream. The detector
-    /// loads `/sd/WAKE_WORD.tflite` at boot, feeds incoming
-    /// 16 kHz PCM through the mel-spectrogram frontend, and
-    /// fires [`crate`]-side `PTT_TRIGGER` on detection so the
-    /// agent-sidecar task captures the post-wake utterance. Off
-    /// by default so units without a model or microphone don't
-    /// pay the inference cost. If the file is missing or the
-    /// model fails to load, the task logs and parks — the rest
-    /// of the firmware is unaffected.
+    /// detection over the ES7210 microphone stream using Espressif
+    /// ESP-SR `WakeNet`. The packed model registry ships inside the
+    /// firmware image; detection fires the same
+    /// `RemoteCommand::StartListen` the operator `POST /listen`
+    /// route does. Off by default so units that don't want the
+    /// always-on listener don't pay the model's RAM. If the model
+    /// can't be resolved or instantiated, the task logs and parks —
+    /// the rest of the firmware is unaffected.
     pub wake_word_enabled: bool,
-    /// Int8 score threshold above which the wake-word detector
-    /// treats a model output as a positive detection. The
-    /// microWakeWord int8 quantization maps the streaming
-    /// classifier's `[0.0, 1.0]` confidence onto `[-128, 127]`;
-    /// the bundled-model reference threshold ≈ 0.95 lands near
-    /// `100`, which is the firmware default. Lower values
-    /// (≈80) increase sensitivity (more wakes, more false
-    /// positives); higher values (≈115) tighten it. Tune on
-    /// device per model: a different `.tflite` may want a
-    /// different cut-point.
-    pub wake_word_threshold: i8,
-    /// Size of the tensor arena handed to `TFLite` Micro at boot,
-    /// in KiB. The `microWakeWord` v2 streaming family declares
-    /// 17–26 KiB nominal; the default `64` leaves headroom for the
-    /// TFLM planner's scratch space and small architecture changes.
-    /// Bump when a custom `.tflite` model fails `allocate_tensors`
-    /// with the default. Allocated once at boot from PSRAM — config
-    /// changes via `PUT /settings` take effect on next reboot.
-    /// Must be `>= 1`; `0` is rejected by [`validate`] so the
-    /// operator gets feedback from the HTTP write rather than
-    /// discovering a parked task on next reboot.
-    pub wake_word_arena_kib: u32,
+    /// Packed `WakeNet` model directory name inside the vendored
+    /// `srmodels.bin` registry, e.g. `wn9_hiesp` ("Hi, ESP"),
+    /// `wn9_xiaotexiaote_tts2`, `wn9_nihaoxiaoan`, or `wn9_nihaoxiaozhi`.
+    /// Empty (the default) selects `wn9_hiesp`. The registry lookup
+    /// is a substring match, so `wn9` also resolves. Must be ≤ 32
+    /// bytes of `[A-Za-z0-9_]`; [`validate`] rejects anything else.
+    pub wake_word_model: String,
     /// Persona slug the firmware advertises to the sidecar via
     /// `X-Persona-Name` on every `POST /v1/listen`. Empty (the
     /// default) leaves the header off so the sidecar applies its
@@ -551,8 +535,7 @@ impl Default for BehaviorConfig {
             agent_sidecar_token: String::new(),
             follower_leader_hostname: String::new(),
             wake_word_enabled: false,
-            wake_word_threshold: 100,
-            wake_word_arena_kib: 64,
+            wake_word_model: String::new(),
             persona_name: String::new(),
             voicevox_url: String::new(),
             voicevox_speaker_id: DEFAULT_VOICEVOX_SPEAKER_ID,
@@ -764,9 +747,7 @@ pub fn validate(config: &Config) -> Result<(), ConfigError> {
         return Err(ConfigError::InvalidHeadTrim(config.head.tilt_trim_deg));
     }
     validate_esp_now(&config.esp_now)?;
-    if config.behavior.wake_word_arena_kib == 0 {
-        return Err(ConfigError::InvalidWakeWordArenaKib);
-    }
+    validate_wake_word_model(&config.behavior.wake_word_model)?;
     validate_agent_sidecar_token(&config.behavior.agent_sidecar_token)?;
     validate_persona_name(&config.behavior.persona_name)?;
     validate_speech_locale(&config.behavior.speech_locale)?;
@@ -882,6 +863,30 @@ fn validate_persona_name(name: &str) -> Result<(), ConfigError> {
         || name.contains("..")
     {
         return Err(ConfigError::PersonaNameInvalidChars);
+    }
+    Ok(())
+}
+
+/// Cap on `behavior.wake_word_model`, matching the firmware's
+/// `heapless::String<32>` task argument.
+const WAKE_WORD_MODEL_MAX_BYTES: usize = 32;
+
+/// Reject a packed `WakeNet` model name that the firmware can't pass
+/// to the registry filter.
+///
+/// Empty short-circuits — the firmware resolves it to the default
+/// `wn9_hiesp` model. A non-empty value must be a plain directory
+/// name: `[A-Za-z0-9_]`, at most [`WAKE_WORD_MODEL_MAX_BYTES`] bytes.
+fn validate_wake_word_model(model: &str) -> Result<(), ConfigError> {
+    if model.is_empty() {
+        return Ok(());
+    }
+    if model.len() > WAKE_WORD_MODEL_MAX_BYTES
+        || !model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(ConfigError::InvalidWakeWordModel(model.into()));
     }
     Ok(())
 }
@@ -1156,14 +1161,22 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_zero_wake_word_arena_kib() {
+    fn validate_rejects_non_directory_wake_word_model() {
         let mut c = Config::default();
         c.wifi.ssid = "x".to_string();
-        c.behavior.wake_word_arena_kib = 0;
+        c.behavior.wake_word_model = "wn9/../hiesp".to_string();
         assert!(matches!(
             validate(&c),
-            Err(ConfigError::InvalidWakeWordArenaKib)
+            Err(ConfigError::InvalidWakeWordModel(_))
         ));
+    }
+
+    #[test]
+    fn validate_accepts_packed_wake_word_model() {
+        let mut c = Config::default();
+        c.wifi.ssid = "x".to_string();
+        c.behavior.wake_word_model = "wn9_xiaotexiaote_tts2".to_string();
+        assert!(validate(&c).is_ok());
     }
 
     #[test]

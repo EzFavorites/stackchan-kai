@@ -43,7 +43,7 @@ benches can share helpers.
 | `audio.rs`         | I²S0 + AW88298 / ES7210 bring-up. RX RMS loop publishing on `AUDIO_RMS_SIGNAL` and the 20 ms `AUDIO_FRAME_PUBSUB`; TX feeder draining the queued `Box<dyn AudioSource>`s from the speech router. `AUDIO_TX_PLAYING` gates RMS against speaker self-trigger. |
 | `audio_debug.rs`   | UDP tee for `AUDIO_FRAME_PUBSUB` — see [docs/audio-debug.md](../../docs/audio-debug.md). Opt-in via `behavior.audio_debug_udp_target`. |
 | `camera.rs`        | `LCD_CAM` + DMA capture loop. Each frame publishes on `CAMERA_FRAME_SIGNAL` (LCD preview) and feeds `tracker::Tracker::step`; result on `CAMERA_TRACKING_SIGNAL`. |
-| `wake_word.rs`     | On-device wake-word inference, opt-in via `behavior.wake_word_enabled` + presence of `/sd/WAKE_WORD.tflite`. Subscribes to `AUDIO_FRAME_PUBSUB`, runs the streaming mel frontend from [`stackchan-audio-features`](../stackchan-audio-features), and ticks a TFLite-micro interpreter via [`esp-tflite-micro-sys`](../esp-tflite-micro-sys). |
+| `wake_word.rs`     | On-device wake-word inference, opt-in via `behavior.wake_word_enabled`. Subscribes to `AUDIO_FRAME_PUBSUB`, frames the stream into 30 ms chunks, and runs Espressif ESP-SR `WakeNet` on the packed `wn9` model registry linked by [`esp_sr_sys`](../esp_sr_sys). |
 | `agent_sidecar.rs` | Push-to-talk + sidecar HTTP agent client. PTT triggered by `POST /listen` (or MCP `start_listen`); captures PCM, POSTs to `behavior.agent_sidecar_url`, surfaces the reply through the existing `RemoteCommand` channel. |
 | `tracking_trace.rs`| `defmt` event catalogue for the `tracking-trace` Cargo feature. |
 | `chime.rs`         | Hourly chime task — top-of-hour chirp. Opt-in via `behavior.hourly_chime_enabled`. |
@@ -78,7 +78,7 @@ flowchart TB
     Exp --> Lcd[SPI2 + mipidsi ILI9342C 320×240 RGB565]
     Lcd --> Servo[SCServo UART1 head pan+tilt]
     Servo --> Py[PY32 servo-power + WS2812 ring]
-    Py --> Sd[SD mount → STACKCHAN.RON, WAKE_WORD.tflite, RUNTIME.RON]
+    Py --> Sd[SD mount → STACKCHAN.RON, RUNTIME.RON]
     Sd --> Spawn[Spawn embassy tasks]
     Spawn --> Net[wifi → sntp → http workers → mdns → esp_now → ble]
     Spawn --> Sense[render, head, touch, body_touch, imu, ambient, button, leds, power, ir, watchdog]
@@ -309,12 +309,8 @@ table; use the just recipes when you want OTA to work.
 - **Consumes [`stackchan-tts`](../stackchan-tts)** for the
   `SpeechBackend` trait and the `BakedBackend` (sine SFX + verbal
   phrase PCM).
-- **Consumes [`stackchan-audio-features`](../stackchan-audio-features)**
-  for the wake-word frontend mel spectrogram.
-- **Consumes [`stackchan-desktop-protocol`](../stackchan-desktop-protocol)**
-  for the Hardware Buddy NUS message parsing + rendering.
-- **Consumes [`esp-tflite-micro-sys`](../esp-tflite-micro-sys)** for
-  the wake-word TFLite-micro interpreter.
+- **Consumes [`esp_sr_sys`](../esp_sr_sys)** for the wake-word
+  `WakeNet` detector + packed `wn9` models.
 - **Consumes [`tracker`](../tracker)** for the block-grid motion
   tracker on the camera path.
 - **Stability:** Experimental in v0.x. Module structure and the

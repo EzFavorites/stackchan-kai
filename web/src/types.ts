@@ -117,8 +117,7 @@ export type Behavior = {
   agent_sidecar_token: string;
   follower_leader_hostname: string;
   wake_word_enabled: boolean;
-  wake_word_threshold: number;
-  wake_word_arena_kib: number;
+  wake_word_model: string;
 };
 
 export type Imu = {

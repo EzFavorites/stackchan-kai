@@ -167,15 +167,10 @@ pub fn render_ron_bare(config: &Config) -> Result<String, ConfigError> {
         "        wake_word_enabled: {},",
         config.behavior.wake_word_enabled
     );
-    let _ = writeln!(
-        out,
-        "        wake_word_threshold: {},",
-        config.behavior.wake_word_threshold
-    );
-    let _ = writeln!(
-        out,
-        "        wake_word_arena_kib: {},",
-        config.behavior.wake_word_arena_kib
+    push_field(
+        &mut out,
+        "        wake_word_model",
+        &config.behavior.wake_word_model,
     );
     push_field(
         &mut out,
@@ -785,8 +780,7 @@ impl<'a> Parser<'a> {
         let mut agent_sidecar_token: Option<String> = None;
         let mut follower_leader_hostname: Option<String> = None;
         let mut wake_word_enabled: Option<bool> = None;
-        let mut wake_word_threshold: Option<i8> = None;
-        let mut wake_word_arena_kib: Option<u32> = None;
+        let mut wake_word_model: Option<String> = None;
         let mut persona_name: Option<String> = None;
         let mut voicevox_url: Option<String> = None;
         let mut voicevox_speaker_id: Option<u16> = None;
@@ -873,17 +867,23 @@ impl<'a> Parser<'a> {
                     }
                     wake_word_enabled = Some(self.parse_bool()?);
                 }
-                "wake_word_threshold" => {
-                    if wake_word_threshold.is_some() {
-                        return Err(bare_err("duplicate behavior field", "wake_word_threshold"));
+                "wake_word_model" => {
+                    if wake_word_model.is_some() {
+                        return Err(bare_err("duplicate behavior field", "wake_word_model"));
                     }
-                    wake_word_threshold = Some(self.parse_i8()?);
+                    wake_word_model = Some(self.parse_string()?);
+                }
+                // Legacy keys from the TFLM-era schema. Still present in
+                // `/sd/STACKCHAN.RON` files written by firmware ≤ 0.116,
+                // and a hard parse failure here would fall back to
+                // `Config::default()` and wipe the stored Wi-Fi. Parse
+                // and discard; the next `PUT /settings` rewrites the
+                // file without them.
+                "wake_word_threshold" => {
+                    let _ = self.parse_i8()?;
                 }
                 "wake_word_arena_kib" => {
-                    if wake_word_arena_kib.is_some() {
-                        return Err(bare_err("duplicate behavior field", "wake_word_arena_kib"));
-                    }
-                    wake_word_arena_kib = Some(self.parse_u32()?);
+                    let _ = self.parse_u32()?;
                 }
                 "persona_name" => {
                     if persona_name.is_some() {
@@ -927,8 +927,7 @@ impl<'a> Parser<'a> {
             agent_sidecar_token: agent_sidecar_token.unwrap_or_default(),
             follower_leader_hostname: follower_leader_hostname.unwrap_or_default(),
             wake_word_enabled: wake_word_enabled.unwrap_or(false),
-            wake_word_threshold: wake_word_threshold.unwrap_or(100),
-            wake_word_arena_kib: wake_word_arena_kib.unwrap_or(64),
+            wake_word_model: wake_word_model.unwrap_or_default(),
             persona_name: persona_name.unwrap_or_default(),
             voicevox_url: voicevox_url.unwrap_or_default(),
             voicevox_speaker_id: voicevox_speaker_id.unwrap_or(1),

@@ -210,73 +210,55 @@ For a self-hosted Japanese TTS engine the firmware drives **directly**
 
 ## Enable the wake word (optional)
 
-Wake-word detection is local-only — microWakeWord v2 streaming
-inference via TFLite Micro + ESP-NN on the ESP32-S3. Two pieces
-both have to be in place or the wake task parks at boot.
+Wake-word detection is local-only — Espressif ESP-SR `WakeNet` on the
+ESP32-S3. The detector and the model ship inside the firmware image
+(`crates/esp_sr_sys` vendors the official `libwakenet.a` plus the
+packed `wn9` model registry); no SD-card model is needed.
 
-### 1. Drop a model on the SD card
+### 1. Pick a model (optional)
 
-Place a TFLite model at `/sd/WAKE_WORD.tflite`. The firmware reads
-it once at boot and never re-reads — config changes via
-`PUT /settings` take effect on the next reboot.
+Two packed `wn9` wake-word models ship with the firmware:
 
-Compatible models: any int8-quantized streaming microWakeWord v2
-`.tflite` from the [microWakeWord
-library](https://github.com/kahrendt/microWakeWord) — `hey_jarvis`,
-`okay_nabu`, `alexa`, custom-trained, and so on. The 20-operator
-set the firmware registers matches what ESPHome's `streaming_model.cpp`
-exposes, so any model that loads under ESPHome should load here.
+| `wake_word_model` | Wake phrase |
+|---|---|
+| `wn9_hiesp` (default) | "Hi, ESP" |
+| `wn9_xiaotexiaote_tts2` | "小特小特" |
 
-To train a model for your own wake phrase, see
-[`tools/kws-trainer/`](../tools/kws-trainer/README.md): `kws-record`
-captures samples over UDP from the firmware, `kws-build-dataset`
-turns a labelled directory into a train/val/test manifest, and
-`kws-eval` runs a trained `.tflite` against a WAV to tune
-`wake_word_threshold` without reflashing.
+Empty (the default) selects `wn9_hiesp`. The registry lookup is a
+substring match, so `wn9` also resolves.
 
-A unit booted without `/sd/WAKE_WORD.tflite` still works — the wake
-task parks; the sidecar still fires on `POST /listen`. The model is
-only required for the hands-free path.
+The firmware has no model trainer — the two Espressif-packaged models
+are what they are. If you need a custom phrase, the host-side tooling
+is gone with the TFLM path; use `tools/kws-trainer/` only to evaluate
+the old `.tflite` models.
+
+A unit with `wake_word_enabled = false` still works — the wake task
+parks; the sidecar still fires on `POST /listen`. The model is only
+required for the hands-free path.
 
 ### 2. Flip the config flag
 
 ```ron
 behavior: (
     wake_word_enabled: true,
-    wake_word_threshold: 100,   // int8 cut-point; 100 ≈ 0.95 confidence
-    wake_word_arena_kib: 64,    // TFLM tensor arena, in KiB
+    wake_word_model: "wn9_hiesp",   // packed model; "" = default
     // ... other behavior flags ...
 )
 ```
 
-- `wake_word_enabled` — falls back to `false` if the field is missing
-  or the model isn't found. Both have to be true for the task to wire
-  up.
-- `wake_word_threshold` — int8 score above which the firmware treats
-  the model output as a positive detection. Lower values (≈80)
-  increase sensitivity at the cost of false positives; higher values
-  (≈115) tighten it. Tune per model. `kws-eval` reports the model's
-  *dequantized* output (float in `[0.0, 1.0]`) while the firmware
-  compares against the *raw* int8. Convert by inverting the model's
-  output quantization: `wake_word_threshold = round(float_score /
-  output_scale) + output_zero_point`. For the canonical microWakeWord
-  output quant (`scale=1/255, zero_point=-128`), a `kws-eval` peak of
-  `0.89` maps to `~99`; `0.95` maps to `~114`. Check your model's
-  exact quant via the TFLite Python API if the canonical values
-  don't apply.
-- `wake_word_arena_kib` — size of the TFLM tensor arena in KiB.
-  The microWakeWord v2 family declares 17–26 KiB nominal; `64` leaves
-  headroom for the TFLM planner's scratch space. Bump if a custom
-  `.tflite` fails `allocate_tensors` at boot (the firmware logs a
-  warning and parks).
+- `wake_word_enabled` — falls back to `false` if the field is missing.
+- `wake_word_model` — packed model directory name; empty (default)
+  selects `wn9_hiesp`. Must be ≤ 32 bytes of `[A-Za-z0-9_]`; anything
+  else is rejected by `PUT /settings` validation.
 
 A successful boot logs something like:
 
 ```
-INFO  wake-word: interpreter ready (1 inputs, 1 outputs, arena=65536 B, threshold=100)
+INFO  wake-word: wakenet ready (model="wn9_hiesp", words=1, chunk=480 samples)
+INFO  wake-word: phrase="Hi, ESP"
 ```
 
-When the model fires, the log line is `wake-word: fired (score=…)`.
+When the model fires, the log line is `wake-word: fired`.
 
 ## Verify
 
@@ -303,10 +285,11 @@ seconds before returning to autonomous behavior.
 
 ### With the wake word
 
-Reboot the unit, watch the defmt monitor for `wake-word: interpreter
-ready`, then speak the wake phrase. The path through the firmware is
-identical to the route-driven test above — the wake-word detector
-fires the same `RemoteCommand::StartListen` the HTTP route does.
+Reboot the unit, watch the defmt monitor for `wake-word: wakenet
+ready`, then speak the wake phrase ("Hi, ESP" for the default model).
+The path through the firmware is identical to the route-driven test
+above — the wake-word detector fires the same
+`RemoteCommand::StartListen` the HTTP route does.
 
 The cooldown after a fire is 5 seconds (capture + 1 s padding), so
 back-to-back triggers within that window are suppressed silently.
@@ -315,11 +298,13 @@ back-to-back triggers within that window are suppressed silently.
 
 | Symptom | First thing to check |
 |---|---|
-| `wake-word: disabled (enabled=…, model=…); idle` at boot | Either the config flag is `false` or `/sd/WAKE_WORD.tflite` wasn't found. |
-| `wake-word: allocate_tensors failed` at boot | Bump `wake_word_arena_kib`; the model needs more arena than the default. |
-| `wake-word: Interpreter::new failed (bad model or schema mismatch)` | The `.tflite` is malformed or uses operators outside the registered set. Try a stock microWakeWord library model first. |
-| Wake fires constantly on ambient noise | Raise `wake_word_threshold` (try 110 → 120 in steps). |
-| Wake never fires on real utterances | Lower `wake_word_threshold` (try 90 → 80 in steps). |
+| `wake-word: disabled (enabled=false); idle` at boot | `wake_word_enabled` is `false`. |
+| `wake-word: srmodels registry load failed` | Model registry allocation failed; check the heap-allocator log. |
+| `wake-word: no packed model matching … in srmodels.bin` | `wake_word_model` names a model that isn't packed — use `wn9_hiesp` or `wn9_xiaotexiaote_tts2`. |
+| `wake-word: WakeNet::new failed` | The model name resolved but the detector couldn't instantiate — usually a heap-allocator issue (see `esp_alloc` stats). |
+| `wake-word: model chunk size … != framer 480` | Unpacked a model with a non-480-sample chunk; this build only supports the wn9 family. |
+| Wake fires constantly on ambient noise | `WakeNet` is always in `Normal` mode; the wn9 models are tuned for ~0.6 threshold. If noise triggers it, reduce gain or check the mic for clipping. |
+| Wake never fires on real utterances | Confirm the mic path works via `audio-debug`; then check the phrase matches the model ("Hi, ESP"). |
 | `sidecar: link down` toast | Wi-Fi disconnected between the wake fire and the POST. Check the dashboard's network status. |
 | `sidecar: post failed` toast | Sidecar unreachable, returned non-2xx, replied with malformed JSON, or the JSON body has no `text` field. Try `curl`ing the sidecar's `/healthz` directly and confirm the response includes a top-level `"text": "..."` key. |
 | `sidecar: timed out` toast | Sidecar took longer than 15 s. Almost always means the LLM call upstream is slow; the firmware bound is fixed. |

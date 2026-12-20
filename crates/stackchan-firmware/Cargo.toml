@@ -43,16 +43,13 @@ stackchan-net = { path = "../stackchan-net", default-features = false }
 # `src/ble/server.rs` and feeds parsed inbound messages onto
 # `DESKTOP_INBOUND` for downstream consumers.
 stackchan-desktop-protocol = { path = "../stackchan-desktop-protocol" }
-# Streaming mel-spectrogram frontend used by the wake-word task —
-# 480-sample window, 160-sample hop, 40 int8 mel bins. Pure-Rust
-# `no_std + alloc`; pulled in unconditionally because the firmware
-# always builds the wake-word module (which parks at runtime when
-# disabled or model-less).
-stackchan-audio-features = { path = "../stackchan-audio-features" }
-# FFI bindings to `esp-tflite-micro` + `esp-nn` for on-device
-# wake-word inference. Builds only on `xtensa-esp32s3-none-elf`;
-# the host CI gates exclude this crate alongside the firmware crate.
-esp-tflite-micro-sys = { path = "../esp-tflite-micro-sys" }
+# Espressif ESP-SR (WakeNet) for on-device wake-word detection.
+# Vendors the official `libwakenet.a` / `libesp_sr_algorithms.a`
+# for ESP32-S3 plus the packed `srmodels.bin` registry (~3.3 MiB,
+# linked into the app image). Builds only on
+# `xtensa-esp32s3-none-elf`; host CI gates exclude this crate
+# alongside the firmware crate.
+ember_esp_sr = { version = "0.1.0", features = ["esp32s3"] }
 # FAT16/32 over the `embedded-hal` `SpiDevice` shape — `SdSpiDevice`
 # in `sd_spi.rs` provides the SD-side adapter (with GPIO35 OE flip).
 # Sync (blocking); SD I/O happens at boot + during `PUT /settings`,

@@ -129,15 +129,14 @@ pub enum ConfigError {
     #[error("esp_now.tx_rate_hz must be <= 20; got {0}")]
     InvalidEspNowTxRate(u8),
 
-    /// `behavior.wake_word_arena_kib` was `0`. The wake-word task
-    /// allocates the tensor arena once at boot; an empty arena
-    /// makes `Interpreter::new` return `None` and leaves the task
-    /// permanently parked with only a `defmt::error!` to show for
-    /// it. Reject at validation time so the operator gets feedback
-    /// from `PUT /settings` instead of needing to reboot to see
-    /// the failure.
-    #[error("behavior.wake_word_arena_kib must be >= 1; got 0")]
-    InvalidWakeWordArenaKib,
+    /// `behavior.wake_word_model` was not a packed model directory
+    /// name: over 32 bytes, or containing anything outside
+    /// `[A-Za-z0-9_]`. The firmware passes it to the ESP-SR registry
+    /// filter as a substring, so a typo would otherwise silently
+    /// park the detector. Reject at validation time so the operator
+    /// gets feedback from `PUT /settings`.
+    #[error("behavior.wake_word_model must be <= 32 bytes of [A-Za-z0-9_]; got {0:?}")]
+    InvalidWakeWordModel(String),
 
     /// `behavior.agent_sidecar_token` exceeded the per-request HTTP
     /// header budget. The firmware's request-header buffer is sized

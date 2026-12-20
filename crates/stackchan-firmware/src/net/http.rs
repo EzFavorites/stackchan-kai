@@ -768,9 +768,8 @@ async fn handle_get_settings_backup(socket: &mut TcpSocket<'_>) -> Result<(), Ht
 /// - `mdns.hostname` (mdns task arg at spawn)
 /// - `time.tz` / `time.sntp_servers` (SNTP task args at spawn)
 /// - `tracker.*` (tracker overlay reads once at boot)
-/// - `behavior.wake_word_enabled` / `wake_word_threshold` /
-///   `wake_word_arena_kib` (wake-word task reads once + allocates
-///   the tensor arena at spawn)
+/// - `behavior.wake_word_enabled` / `wake_word_model` (wake-word
+///   task spawns the ESP-SR detector once with these as args)
 /// - `behavior.soliloquy_enabled` / `battery_icon_enabled` /
 ///   `toast_overlay_enabled` (each modifier instance captures the
 ///   flag at boot — see `main.rs` render-task setup)
@@ -802,8 +801,7 @@ fn requires_reboot(prev: &stackchan_net::Config, new: &stackchan_net::Config) ->
     let b_prev = &prev.behavior;
     let b_new = &new.behavior;
     if b_prev.wake_word_enabled != b_new.wake_word_enabled
-        || b_prev.wake_word_threshold != b_new.wake_word_threshold
-        || b_prev.wake_word_arena_kib != b_new.wake_word_arena_kib
+        || b_prev.wake_word_model != b_new.wake_word_model
         || b_prev.soliloquy_enabled != b_new.soliloquy_enabled
         || b_prev.hourly_chime_enabled != b_new.hourly_chime_enabled
         || b_prev.battery_icon_enabled != b_new.battery_icon_enabled

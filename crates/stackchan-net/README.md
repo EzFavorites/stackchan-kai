@@ -51,8 +51,7 @@ runs.
         agent_sidecar_token: "",
         follower_leader_hostname: "",
         wake_word_enabled: false,
-        wake_word_threshold: 100,
-        wake_word_arena_kib: 64,
+        wake_word_model: "",
     ),
     head: ( pan_trim_deg: 0.0, tilt_trim_deg: 49.0 ),
 )

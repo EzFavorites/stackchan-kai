@@ -1229,7 +1229,6 @@ async fn main(spawner: Spawner) -> ! {
     // edge (see `sd_spi.rs`). A missing card or unparseable file is
     // not fatal: the firmware logs a warn and uses `Config::default`.
     let sd_cs = Output::new(peripherals.GPIO4, Level::High, OutputConfig::default());
-    let mut wake_word_model: &'static [u8] = &[];
     let net_config = match storage::Storage::mount(spi_bus, sd_cs) {
         Ok(mut sd) => {
             let cfg = match sd.read_config() {
@@ -1240,30 +1239,6 @@ async fn main(spawner: Spawner) -> ! {
                 Err(e) => {
                     defmt::warn!("SD: read /sd/STACKCHAN.RON failed ({}); using defaults", e);
                     stackchan_net::Config::default()
-                }
-            };
-            // Read the optional wake-word model from /sd/WAKE_WORD.tflite.
-            // Missing file is the off-by-default state for units that
-            // never configured wake-word; an oversize file or read error
-            // logs and leaves the model empty so the task parks.
-            wake_word_model = match sd.read_wake_word_model() {
-                Ok(bytes) if !bytes.is_empty() => {
-                    defmt::info!(
-                        "SD: loaded /sd/WAKE_WORD.tflite ({=usize} bytes)",
-                        bytes.len(),
-                    );
-                    bytes.leak()
-                }
-                Ok(_) => {
-                    defmt::info!("SD: /sd/WAKE_WORD.tflite missing; wake-word task will idle",);
-                    &[]
-                }
-                Err(e) => {
-                    defmt::warn!(
-                        "SD: read /sd/WAKE_WORD.tflite failed ({}); wake-word task will idle",
-                        e,
-                    );
-                    &[]
                 }
             };
             // Park the mounted storage handle in the shared mutex so
@@ -1525,28 +1500,31 @@ async fn main(spawner: Spawner) -> ! {
     }
 
     // On-device wake-word detector — opt-in via
-    // `behavior.wake_word_enabled` *and* the presence of
-    // `/sd/WAKE_WORD.tflite`. The detector subscribes to
-    // `AUDIO_FRAME_PUBSUB`, feeds each 20 ms frame through the
-    // mel-spectrogram frontend, and runs each mel frame through
-    // a TFLite Micro interpreter. A positive detection signals
+    // `behavior.wake_word_enabled`. The detector subscribes to
+    // `AUDIO_FRAME_PUBSUB`, frames each 20 ms frame into 30 ms
+    // chunks, and runs ESP-SR `WakeNet` on the packed `srmodels.bin`
+    // registry linked into the image. A positive detection signals
     // `REMOTE_COMMAND_QUEUE` with `RemoteCommand::StartListen`,
     // converging on the same path operator-initiated `POST /listen`
     // takes — sidecar PCM capture plus the cosmetic modifier graph
-    // (`Attention::Listening`, ear decorator, ack chirp). Empty
-    // model or `wake_word_enabled = false` parks the task.
-    // Saturating KiB→bytes: a pathological config (e.g.
-    // `wake_word_arena_kib: u32::MAX`) shouldn't wrap to a tiny
-    // allocation. `usize` is 32-bit on xtensa-esp32s3, so the upper
-    // bound `usize::MAX` clamps any value > ~4 GiB to 4 GiB — still
-    // way beyond what `esp-alloc` can satisfy, but the failure mode
-    // is a clean PSRAM-exhausted panic rather than a silent wrap.
-    let arena_bytes: usize =
-        (net_config.behavior.wake_word_arena_kib as usize).saturating_mul(1024);
+    // (`Attention::Listening`, ear decorator, ack chirp).
+    // `behavior.wake_word_model` names the packed model directory
+    // (empty selects the `wn9_hiesp` default); `wake_word_enabled =
+    // false` parks the task before it touches the registry.
+    let mut wake_word_model: heapless::String<32> = heapless::String::new();
+    if wake_word_model
+        .push_str(&net_config.behavior.wake_word_model)
+        .is_err()
+    {
+        // SD-loaded configs skip `Config::validate`, so a hand-edited
+        // over-long name lands here; fall back to the default model.
+        defmt::warn!(
+            "wake-word: model name {:?} exceeds 32 bytes; using default",
+            defmt::Debug2Format(&net_config.behavior.wake_word_model),
+        );
+    }
     if let Err(e) = spawner.spawn(stackchan_firmware::wake_word::wake_word_task(
         net_config.behavior.wake_word_enabled,
-        net_config.behavior.wake_word_threshold,
-        arena_bytes,
         wake_word_model,
     )) {
         defmt::panic!("spawn(wake_word_task) failed: {}", defmt::Debug2Format(&e));

@@ -1,0 +1,47 @@
+[package]
+edition = "2024"
+rust-version = "1.88"
+name = "esp_sr_sys"
+version = "0.1.0"
+build = "build.rs"
+links = "esp_sr"
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Raw no_std FFI surface for Espressif ESP-SR on bare-metal ESP32-S3 (wake word)"
+readme = "README.md"
+keywords = ["esp32", "esp-sr", "wake-word", "no-std", "embedded"]
+categories = ["embedded", "no-std", "external-ffi-bindings", "hardware-support"]
+# Upstream publishes under `MIT OR Apache-2.0`. The vendored ESP-SR binaries
+# and model weights carry Espressif's own MIT variant, which is conditional
+# on Espressif hardware — see `THIRD-PARTY-NOTICES.md` and `README.md`.
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/vintcessun/ember-esp-sr"
+# Vendored locally for the wake-word task: only the ESP32-S3 prebuilt
+# libraries and the two `wn9` wake-word models are kept. The rest of the
+# upstream payload — the other chip trees and the 3.3 MiB packed model
+# registry — is removed, which is what keeps the packed blob small enough
+# to link alongside the firmware's own `.text`. Not published.
+
+[features]
+default = []
+esp32s3 = []
+
+[lib]
+name = "esp_sr_sys"
+crate-type = ["rlib"]
+path = "src/lib.rs"
+
+[dependencies.libm]
+version = "0.2.15"
+
+[build-dependencies.cc]
+version = "1.2.61"
+
+[lints.rust]
+# Vendored FFI surface: `extern "C"` blocks and raw-pointer work need
+# `unsafe`, which the workspace's `rust.unsafe_code = "deny"` forbids.
+unsafe_code = "allow"
+

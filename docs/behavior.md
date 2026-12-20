@@ -31,9 +31,8 @@ enough to warrant its own page (e.g. audio debug, sidecar), the
 | `agent_sidecar_url` | URL | empty | live | HTTP target for push-to-talk audio. Empty disables the agent task. See [sidecar](sidecar) for the wire protocol and [voice](voice) for the end-to-end loop. |
 | `agent_sidecar_token` | string | empty | live | Bearer token for the sidecar. Wire-redacted in `GET /settings` exactly like `wifi.psk` and `auth.token`. |
 | `follower_leader_hostname` | string | empty | live | Bare first label of another Stack-chan to mimic via mDNS (e.g. `"kitchen-cat"`, not `"kitchen-cat.local"`). Empty disables follower mode. |
-| `wake_word_enabled` | bool | `false` | **reboot** | Runs on-device wake-word detection. Loads `/sd/WAKE_WORD.tflite` at boot; missing file parks the task. |
-| `wake_word_threshold` | i8 | `100` | **reboot** | Int8 detection cut-point. Bundled-model reference ≈ 0.95 confidence lands near 100. Lower = more sensitive. |
-| `wake_word_arena_kib` | u32 | `64` | **reboot** | TFLite Micro arena size in KiB. Allocated once at boot from PSRAM. Must be `>= 1`; `0` is rejected by validation. |
+| `wake_word_enabled` | bool | `false` | **reboot** | Runs on-device wake-word detection. Models ship in the firmware (ESP-SR `WakeNet`); no SD file needed. |
+| `wake_word_model` | string | empty | **reboot** | Packed `wn9` model directory. Empty (default) selects `wn9_hiesp` ("Hi, ESP"); the other packed model is `wn9_xiaotexiaote_tts2`. ≤ 32 bytes of `[A-Za-z0-9_]`. |
 | `persona_name` | string | empty | live | Persona slug advertised to the sidecar via `X-Persona-Name`. Empty leaves the header off (sidecar default persona). ≤ 64 bytes, no control chars / path separators. |
 | `voicevox_url` | URL | empty | **reboot** | HTTP base URL (`http://ip:port`) of a self-hosted VoiceVox / API-compatible TTS engine. Empty disables the synthesis task. IPv4-literal only — no DNS. See [voice](voice). |
 | `voicevox_speaker_id` | u16 | `1` | **reboot** | VoiceVox speaker (voice) ID. `1` is Zundamon "ノーマル"; query the engine's `GET /speakers` for the catalogue. Ignored when `voicevox_url` is empty. |

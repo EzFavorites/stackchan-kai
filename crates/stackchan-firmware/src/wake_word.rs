@@ -1,50 +1,55 @@
-//! On-device wake-word detector.
+//! On-device wake-word detector — Espressif ESP-SR `WakeNet`.
 //!
-//! Opt-in via `behavior.wake_word_enabled` **and** the presence of
-//! `/sd/WAKE_WORD.tflite`. When either is missing, the task parks
-//! immediately — no audio subscriber slot, no tensor arena
-//! allocated, no interpreter constructed.
+//! Opt-in via `behavior.wake_word_enabled`. When `false`, the task
+//! parks immediately — no audio subscriber slot, no model registry
+//! allocated, no `WakeNet` instance constructed.
 //!
 //! ## Pipeline
 //!
 //! ```text
-//! AUDIO_FRAME_PUBSUB  ─►  MelFrontend  ─►  Interpreter  ─►  REMOTE_COMMAND_QUEUE
-//!   (320 i16 samples       (480 / 160      (1 × 40 i8        (StartListen, drained
-//!    every 20 ms)           window/hop)     per timestep)     by the render loop)
+//! AUDIO_FRAME_PUBSUB  ─►  PcmFramer<480>  ─►  WakeNet  ─►  REMOTE_COMMAND_QUEUE
+//!   (320 i16 samples        (30 ms chunks      (esp_wn_          (StartListen, drained
+//!    every 20 ms)            @ 16 kHz)          detect)          by the render loop)
 //! ```
 //!
-//! Each 20 ms `AudioFrame` (320 samples @ 16 kHz) yields one or two
-//! `MelFrame`s through the streaming mel frontend (480-sample window,
-//! 160-sample hop = 10 ms hop). Each mel frame's 40 int8 features
-//! become the input tensor for a single `Interpreter::invoke` call;
-//! the microWakeWord streaming model keeps its own history through
-//! `VarHandle` / `ReadVariable` / `AssignVariable` resource-variable
-//! ops, so the host side feeds one timestep at a time.
+//! Each 20 ms `AudioFrame` (320 samples @ 16 kHz) is accumulated by
+//! [`PcmFramer`] until a full WakeNet chunk (480 samples = 30 ms for
+//! the wn9 family) is ready, then handed to `esp_wn_iface::detect`.
+//! ESP-SR owns its own feature extraction and recurrent state, so
+//! there is no host-side mel frontend and no tensor arena to size.
 //!
-//! When the output score crosses the operator-supplied threshold
-//! (`behavior.wake_word_threshold`, default `100`), the task
-//! signals [`crate::net::http::REMOTE_COMMAND_QUEUE`] with
+//! On [`WakeNetState::Detected`] the task signals
+//! [`crate::net::http::REMOTE_COMMAND_QUEUE`] with
 //! [`RemoteCommand::StartListen`] for `POST_WAKE_CAPTURE_MS`. The
-//! render loop drains the signal and applies the same effects as
-//! an operator-initiated `POST /listen`: trigger the sidecar PCM
-//! capture *and* hand the variant to the modifier graph so the
-//! avatar visibly reacts — [`stackchan_core::Attention::Listening`] hold,
-//! ear decorator overlay, acknowledgement chirp. Both the local
-//! and operator paths converge on this one signal.
+//! render loop drains the signal and applies the same effects as an
+//! operator-initiated `POST /listen`: trigger the sidecar PCM capture
+//! *and* hand the variant to the modifier graph so the avatar visibly
+//! reacts — [`stackchan_core::Attention::Listening`] hold, ear
+//! decorator overlay, acknowledgement chirp. Both the local and
+//! operator paths converge on this one signal.
+//!
+//! The models ship inside the firmware: `esp_sr_sys` links the
+//! official packed `srmodels.bin` registry (`wn9_hiesp` and
+//! `wn9_xiaotexiaote_tts2` — the two wake-word models), and
+//! `behavior.wake_word_model` picks which packed directory name
+//! the registry filter resolves.
 
-// microWakeWord, ESPHome, TFLite Micro, MixConv, MicroInterpreter
-// appear throughout the prose; per-occurrence backticking buries
-// the explanation. Same pattern as `crate::ble` and the
-// `esp-tflite-micro-sys` crate's module-level allow.
+// WakeNet, ESP-SR, esp_wn_iface, srmodels appear throughout the
+// prose; per-occurrence backticking buries the explanation. Same
+// pattern as `crate::ble`.
+
 #![allow(clippy::doc_markdown)]
+// The single `unsafe impl Send` below is this module's only escape
+// hatch from the crate-root `#![deny(unsafe_code)]`.
+#![allow(unsafe_code)]
 
-use alloc::vec;
+use alloc::ffi::CString;
 
 use embassy_sync::pubsub::WaitResult;
-use embassy_time::Instant;
-use esp_tflite_micro_sys::{Interpreter, Resolver, TfLiteStatus};
-use stackchan_audio_features::{MEL_BIN_COUNT, MelFrontend};
+use embassy_time::{Duration, Instant};
+use ember_esp_sr::{ModelList, PcmFramer, WakeNet, WakeNetMode, WakeNetState};
 use stackchan_core::RemoteCommand;
+use static_cell::StaticCell;
 
 use crate::audio::AUDIO_FRAME_PUBSUB;
 use crate::net::http::enqueue_remote_command;
@@ -55,60 +60,60 @@ use crate::net::http::enqueue_remote_command;
 /// `Attention::Listening` hold.
 const POST_WAKE_CAPTURE_MS: u32 = 4_000;
 
-/// Minimum gap between consecutive `enqueue_remote_command()`
-/// calls. Without this, a real wake utterance — which spans dozens
-/// of mel frames above threshold — would call `signal()` on every
-/// frame. Since `Signal` is one-shot consume-and-clear with
-/// last-write-wins payload, the downstream consumers (sidecar
-/// capture, `Attention::Listening` modifier) would re-fire as soon
-/// as the first listen window finished, cascading into a second /
-/// third capture from queued signals. The cooldown is set to
+/// Minimum gap between consecutive `enqueue_remote_command()` calls.
+/// Without this, a real wake utterance — which spans several 30 ms
+/// chunks above the detector's internal threshold — would call
+/// `enqueue_remote_command()` repeatedly, and the downstream
+/// consumers (sidecar capture, `Attention::Listening` modifier)
+/// would re-fire as soon as the first listen window finished,
+/// cascading into a second / third capture. The cooldown is set to
 /// `POST_WAKE_CAPTURE_MS + 1 000 ms` so a new fire is only possible
-/// after the previous window has fully elapsed, ruling out the
-/// cascade pattern regardless of which downstream is slower to
-/// drain.
+/// after the previous window has fully elapsed.
 const POST_WAKE_COOLDOWN_MS: u64 = POST_WAKE_CAPTURE_MS as u64 + 1_000;
 
-/// Index of the wake-word score in the model output tensor. For
-/// single-scalar microWakeWord outputs the tensor is a 1-byte
-/// `[1]` shape and index 0 holds the score; multi-class outputs
-/// would index the positive class explicitly.
-const WAKE_CLASS_INDEX: usize = 0;
+/// Samples per `WakeNet` chunk: 480 samples = 30 ms at 16 kHz, the
+/// wn9 family's contract. `WakeNet::new` reports the model's actual
+/// chunk size at runtime; the task compares against this constant
+/// and parks on mismatch rather than silently mis-framing.
+const WAKE_CHUNK_SAMPLES: usize = 480;
 
-/// Upper bound on the number of `MelFrame`s a single 20 ms audio
-/// frame can emit. With 480-sample windows and 160-sample hops at
-/// 16 kHz, the streaming frontend buffers state across frames; one
-/// 320-sample audio frame produces at most two mel frames after
-/// the initial window fills. Round up to 4 for safety margin.
-const MAX_MEL_FRAMES_PER_AUDIO_FRAME: usize = 4;
+/// Packed model directory used when `behavior.wake_word_model` is
+/// empty: the wn9 English "Hi, ESP" detector vendored by `esp_sr_sys`.
+const DEFAULT_WAKE_MODEL: &str = "wn9_hiesp";
+
+/// Program-lifetime home for the packed model registry. `WakeNet`
+/// borrows it and ESP-SR keeps pointers into it for the handle's
+/// whole life, so it lives in a `StaticCell` rather than on the
+/// task stack.
+static MODEL_LIST: StaticCell<ModelList> = StaticCell::new();
+
+/// `WakeNet` wrapper that satisfies `embassy_executor::Spawner::spawn`'s
+/// `Send` bound.
+struct SendWakeNet(WakeNet<'static>);
+
+// SAFETY: `WakeNet` is `!Send` because its ESP-SR handle owns C-side
+// state that is not thread-safe. This firmware spawns `wake_word_task`
+// exactly once on the single-threaded thread-mode executor (esp-rtos
+// runs embassy on core 0, one task at a time), so the handle never
+// crosses a thread or an interrupt boundary — it is created and
+// dropped inside one task body. `Send` is required only by the
+// spawner's signature; nothing else observes this type.
+// Clippy can't see through the raw-pointer `!Send` in `WakeNet`; the
+// safety argument is in the comment above.
+#[allow(clippy::non_send_fields_in_send_ty)]
+unsafe impl Send for SendWakeNet {}
 
 /// Wake-word task entry point.
 ///
-/// `enabled` mirrors `behavior.wake_word_enabled`; `model_bytes`
-/// is the on-SD-card TFLite model read once at boot and leaked to
-/// a `'static` slice. An empty `model_bytes` parks the task — the
-/// missing-file path through `Storage::read_wake_word_model`
-/// returns `Vec::new()` rather than an error, so this is the
-/// expected default state for units without a model installed.
-///
-/// `threshold` mirrors `behavior.wake_word_threshold` — the int8
-/// score above which the model output is treated as a positive
-/// detection. `arena_bytes` mirrors
-/// `behavior.wake_word_arena_kib * 1024` — the size of the TFLM
-/// tensor arena, allocated once from PSRAM at task start.
+/// `enabled` mirrors `behavior.wake_word_enabled`.
+/// `model` mirrors `behavior.wake_word_model` — the packed model
+/// directory name inside `srmodels.bin` (e.g. `"wn9_hiesp"`); empty
+/// selects [`DEFAULT_WAKE_MODEL`]. The registry lookup is a substring
+/// match, so `"wn9"` also resolves.
 #[embassy_executor::task]
-pub async fn wake_word_task(
-    enabled: bool,
-    threshold: i8,
-    arena_bytes: usize,
-    model_bytes: &'static [u8],
-) -> ! {
-    if !enabled || model_bytes.is_empty() {
-        defmt::info!(
-            "wake-word: disabled (enabled={=bool}, model={=usize} bytes); idle",
-            enabled,
-            model_bytes.len(),
-        );
+pub async fn wake_word_task(enabled: bool, model: heapless::String<32>) -> ! {
+    if !enabled {
+        defmt::info!("wake-word: disabled (enabled=false); idle");
         park_forever().await;
     }
 
@@ -117,79 +122,103 @@ pub async fn wake_word_task(
         park_forever().await;
     };
 
-    // PSRAM-backed tensor arena. Leaking the Vec yields a
-    // `'static mut [u8]` that the interpreter can borrow for the
-    // task's (i.e. program's) lifetime.
-    let arena: &'static mut [u8] = vec![0_u8; arena_bytes].leak();
-
-    let Some(mut resolver) = Resolver::new() else {
-        defmt::error!("wake-word: resolver alloc failed; idle");
-        park_forever().await;
+    // The registry owns C-side state and is loaded exactly once per
+    // boot (`MODEL_LIST_LOADED` rejects a second load).
+    let model_list: &'static ModelList = match ModelList::load_default() {
+        Ok(list) => MODEL_LIST.init(list),
+        Err(e) => {
+            defmt::error!(
+                "wake-word: srmodels registry load failed ({:?}); idle",
+                defmt::Debug2Format(&e),
+            );
+            park_forever().await;
+        }
     };
-    if let Err(e) = register_micro_wake_word_ops(&mut resolver) {
+
+    let requested = if model.is_empty() {
+        DEFAULT_WAKE_MODEL
+    } else {
+        model.as_str()
+    };
+    let Ok(filter) = CString::new(requested) else {
         defmt::error!(
-            "wake-word: op registration failed (status={=i32}); idle",
-            e.0
+            "wake-word: model name {=str} contains a NUL byte; idle",
+            requested,
         );
         park_forever().await;
-    }
-
-    let Some(mut interp) = Interpreter::new(model_bytes, &resolver, arena) else {
-        defmt::error!("wake-word: Interpreter::new failed (bad model or schema mismatch); idle",);
+    };
+    let Some(resolved) = model_list.find(&filter, None) else {
+        defmt::error!(
+            "wake-word: no packed model matching {=str} in srmodels.bin; idle",
+            requested,
+        );
         park_forever().await;
     };
 
-    if let Err(e) = interp.allocate_tensors() {
+    let wakenet = match WakeNet::new(model_list, resolved, WakeNetMode::Normal) {
+        Ok(w) => w,
+        Err(e) => {
+            defmt::error!(
+                "wake-word: WakeNet::new failed for {:?} ({:?}); idle",
+                defmt::Debug2Format(resolved),
+                defmt::Debug2Format(&e),
+            );
+            park_forever().await;
+        }
+    };
+
+    if wakenet.chunk_size() != WAKE_CHUNK_SAMPLES {
         defmt::error!(
-            "wake-word: allocate_tensors failed (status={=i32}); idle",
-            e.0,
+            "wake-word: model chunk size {=usize} != framer {=usize}; idle",
+            wakenet.chunk_size(),
+            WAKE_CHUNK_SAMPLES,
         );
         park_forever().await;
     }
 
     defmt::info!(
-        "wake-word: interpreter ready ({=usize} inputs, {=usize} outputs, arena={=usize} B, threshold={=i8} — output assumed int8-quantised)",
-        interp.inputs_len(),
-        interp.outputs_len(),
-        arena_bytes,
-        threshold,
+        "wake-word: wakenet ready (model={:?}, words={=usize}, chunk={=usize} samples)",
+        defmt::Debug2Format(resolved),
+        wakenet.word_count(),
+        WAKE_CHUNK_SAMPLES,
     );
+    if let Some(word) = wakenet.word_name(1) {
+        defmt::info!("wake-word: phrase={:?}", defmt::Debug2Format(word));
+    }
 
-    let mut frontend = MelFrontend::new();
-    let mut mel_buf: heapless::Vec<[i8; MEL_BIN_COUNT], MAX_MEL_FRAMES_PER_AUDIO_FRAME> =
-        heapless::Vec::new();
+    let mut wakenet = SendWakeNet(wakenet);
+    let mut framer: PcmFramer<WAKE_CHUNK_SAMPLES> = PcmFramer::new();
     // Earliest wall-clock instant at which the next wake fire is
-    // allowed. `None` (the initial state) means "any score is
+    // allowed. `None` (the initial state) means "any detection is
     // eligible to fire"; updated to `now + cooldown` on each fire.
     let mut next_fire_after: Option<Instant> = None;
 
     loop {
         match subscriber.next_message().await {
             WaitResult::Message(frame) => {
-                // Collect mel frames into a small stack buffer
-                // before running inference. Doing the invoke inside
-                // the `push_samples` closure works but threads two
-                // `&mut` borrows (frontend + interp) through the
-                // same expression; collecting first is clearer and
-                // keeps inference cost out of the frontend hot path.
-                mel_buf.clear();
-                // Log the first overflow per audio frame only —
-                // each mel push that exceeds the cap fires the
-                // closure again, and a sustained underrun
-                // upstream would otherwise spam the log at the
-                // mel-frame rate (~50 Hz).
-                let mut overflow_logged = false;
-                frontend.push_samples(&frame.samples, |mel_frame| {
-                    if mel_buf.push(mel_frame.features).is_err() && !overflow_logged {
-                        defmt::warn!(
-                            "wake-word: mel_buf overflow; dropping further frames in this audio block"
-                        );
-                        overflow_logged = true;
+                // Detections are collected inside the framing closure
+                // (it owns the `&mut` on the detector) and acted on
+                // after it returns.
+                let mut detected = false;
+                framer.push(&frame.samples, |chunk| match wakenet.0.detect(chunk) {
+                    Ok(WakeNetState::Detected) => detected = true,
+                    Ok(_) => {}
+                    Err(e) => {
+                        defmt::warn!("wake-word: detect failed ({:?})", defmt::Debug2Format(&e));
                     }
                 });
-                for features in &mel_buf {
-                    run_inference(&mut interp, features, threshold, &mut next_fire_after);
+                if !detected || next_fire_after.is_some_and(|t| Instant::now() < t) {
+                    continue;
                 }
+                next_fire_after =
+                    Some(Instant::now() + Duration::from_millis(POST_WAKE_COOLDOWN_MS));
+                defmt::info!(
+                    "wake-word: fired; requesting {=u32} ms listen window",
+                    POST_WAKE_CAPTURE_MS,
+                );
+                enqueue_remote_command(RemoteCommand::StartListen {
+                    duration_ms: POST_WAKE_CAPTURE_MS,
+                });
             }
             WaitResult::Lagged(n) => {
                 defmt::warn!("wake-word: lagged {=u64} frames", n);
@@ -198,117 +227,9 @@ pub async fn wake_word_task(
     }
 }
 
-/// Feed one mel frame through the interpreter and signal
-/// [`REMOTE_COMMAND_QUEUE`] with [`RemoteCommand::StartListen`] on
-/// detection. Logs and continues on transient errors so a single
-/// bad invoke doesn't kill the task.
-///
-/// `next_fire_after` carries the cooldown deadline across calls:
-/// a fresh fire is suppressed (no `signal()`) until the deadline
-/// has passed, which prevents a single utterance — spanning dozens
-/// of consecutive high-score mel frames — from queueing repeated
-/// listen windows behind the first one.
-fn run_inference(
-    interp: &mut Interpreter<'_>,
-    features: &[i8; MEL_BIN_COUNT],
-    threshold: i8,
-    next_fire_after: &mut Option<Instant>,
-) {
-    let Some(input) = interp.input_bytes_mut(0) else {
-        defmt::warn!("wake-word: input(0) missing after allocate_tensors");
-        return;
-    };
-    if input.len() < features.len() {
-        defmt::warn!(
-            "wake-word: input tensor too small ({=usize} < {=usize})",
-            input.len(),
-            features.len(),
-        );
-        return;
-    }
-    // Bit-pattern-preserving copy: `i8::cast_unsigned()` is the
-    // explicit no-op bitcast TFLM's int8 input tensor expects on a
-    // `u8*` byte buffer. The per-element loop keeps the firmware's
-    // `deny(unsafe_code)` clean — vectorisation is the optimiser's
-    // problem and at 40 bytes / mel frame doesn't matter.
-    for (dst, &feat) in input[..features.len()].iter_mut().zip(features.iter()) {
-        *dst = feat.cast_unsigned();
-    }
-
-    if let Err(e) = interp.invoke() {
-        defmt::warn!("wake-word: invoke failed (status={=i32})", e.0);
-        return;
-    }
-    let Some(output) = interp.output_bytes(0) else {
-        return;
-    };
-    let Some(&score_u8) = output.get(WAKE_CLASS_INDEX) else {
-        return;
-    };
-    // The microWakeWord operator set we register assumes int8
-    // output quantisation (Microsoft / ESPHome reference shape).
-    // A uint8-quantised `.tflite` would still parse, allocate, and
-    // invoke, but `cast_signed()` would flip the half-line: a
-    // strong-positive uint8 score (~229 for 0.9 confidence) reads
-    // as i8 `-27` and never crosses any reasonable threshold,
-    // silently disabling the detector. Operators dropping a model
-    // at `/sd/WAKE_WORD.tflite` need to verify int8 quantisation
-    // upstream (e.g. `tflite-runtime` output_details `dtype` =
-    // `np.int8`) — there's no embedded-side tensor-type check
-    // until the FFI shim exposes one.
-    let score = score_u8.cast_signed();
-    if score < threshold {
-        return;
-    }
-    let now = Instant::now();
-    if let Some(deadline) = *next_fire_after
-        && now < deadline
-    {
-        // High-score frame inside the cooldown window — almost
-        // certainly the same utterance that just fired. Suppress
-        // silently; logging here would spam at the mel-frame rate.
-        return;
-    }
-    defmt::info!("wake-word: fired (score={=i8})", score);
-    enqueue_remote_command(RemoteCommand::StartListen {
-        duration_ms: POST_WAKE_CAPTURE_MS,
-    });
-    *next_fire_after = Some(now + embassy_time::Duration::from_millis(POST_WAKE_COOLDOWN_MS));
-}
-
-/// Register the 20-op microWakeWord operator set on `resolver`.
-///
-/// Order matters only for the resolver's internal table indexing,
-/// not for inference semantics — TFLM consults the table via op
-/// type rather than insertion order. Listing them here in the same
-/// order ESPHome's `streaming_model.cpp` registers them keeps the
-/// table layout byte-comparable across builds.
-fn register_micro_wake_word_ops(resolver: &mut Resolver) -> Result<(), TfLiteStatus> {
-    resolver.add_call_once()?;
-    resolver.add_var_handle()?;
-    resolver.add_reshape()?;
-    resolver.add_read_variable()?;
-    resolver.add_strided_slice()?;
-    resolver.add_concatenation()?;
-    resolver.add_assign_variable()?;
-    resolver.add_conv_2d()?;
-    resolver.add_mul()?;
-    resolver.add_add()?;
-    resolver.add_mean()?;
-    resolver.add_fully_connected()?;
-    resolver.add_logistic()?;
-    resolver.add_quantize()?;
-    resolver.add_depthwise_conv_2d()?;
-    resolver.add_average_pool_2d()?;
-    resolver.add_max_pool_2d()?;
-    resolver.add_pad()?;
-    resolver.add_pack()?;
-    resolver.add_split_v()?;
-    Ok(())
-}
-
-/// Spin forever, parking the task when it can't proceed
-/// (no model, no subscriber slot, allocation failure, …).
+/// Spin forever, parking the task when it can't proceed (disabled,
+/// no subscriber slot, registry failure, model not found, chunk-size
+/// mismatch, …).
 async fn park_forever() -> ! {
     loop {
         embassy_time::Timer::after(embassy_time::Duration::from_secs(3600)).await;
