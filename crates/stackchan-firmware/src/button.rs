@@ -1,6 +1,6 @@
-//! AXP2101 power-button polling task — short-tap + long-press routing.
+//! AXP2101 power-button poller — short-tap + long-press routing.
 //!
-//! Polls the AXP2101's `IRQ_STATUS_1` at 50 ms (20 Hz) for the
+//! Polls the AXP2101's `IRQ_STATUS_1` at 20 Hz for the
 //! `IRQ_PRESS_EDGE_BIT` / `IRQ_RELEASE_EDGE_BIT` flags
 //! ([`axp2101::IRQ_PRESS_EDGE_BIT`] etc), times the gap in software,
 //! and routes the result:
@@ -20,58 +20,84 @@
 //! slow for a UI toggle. Polling both edges and timing the gap costs
 //! one extra register read per tick and gives us arbitrary granularity.
 //!
+//! Driven by the firmware's sensor hub ([`crate::sensor_hub`]): the hub
+//! calls [`ButtonPoller::init`] at boot and [`ButtonPoller::poll`]
+//! every [`POLL_PERIOD_MS`].
+//!
 //! ## Error handling
 //!
-//! Init failure (IRQ enable) logs at `error` and parks the task —
-//! behavior silently degrades to "no button input." Runtime bus
-//! glitches log at `warn` and skip the tick.
+//! Init failure (IRQ enable) logs at `error` and returns `false`; the
+//! hub disables the button slot — behavior silently degrades to "no
+//! button input." Runtime bus glitches log at `warn` and skip the tick.
 
 use axp2101::Axp2101;
-use embassy_time::{Duration, Instant, Timer};
+use embassy_time::Instant;
 use embedded_hal_async::i2c::I2c as AsyncI2c;
 
 use crate::camera::CAMERA_MODE_SIGNAL;
 use crate::touch;
 
 /// Poll cadence. 50 ms = 20 Hz; responsive enough for a button,
-/// light enough on the bus.
-const POLL_PERIOD_MS: u64 = 50;
+/// light enough on the bus. Public so the sensor hub schedules this
+/// poller at the same cadence.
+pub const POLL_PERIOD_MS: u64 = 50;
 
 /// Long-press threshold.
 ///
-/// Holding the power button this long while the task observes a
+/// Holding the power button this long while the poller observes a
 /// press-edge fires a camera-mode toggle. 600 ms is the standard
 /// mobile-UX long-press window — well clear of an accidental hold
 /// and well below AXP2101's ~4 s hardware shutdown timer at
 /// `SYS_CTL[2]`.
 pub const LONG_PRESS_MS: u64 = 600;
 
-/// Enable the press- and release-edge IRQs, then loop forever
-/// classifying each press as either a short tap or a long press.
-pub async fn run_button_loop<I: AsyncI2c>(bus: I) -> ! {
-    let mut pmic = Axp2101::new(bus);
-    if let Err(e) = pmic.enable_power_key_edge_irqs().await {
-        defmt::error!(
-            "AXP2101 button: enable edge IRQs failed ({}); power button disabled",
-            defmt::Debug2Format(&e),
-        );
-        park().await;
+/// AXP2101 power-button poller driven by the sensor hub.
+pub struct ButtonPoller<I> {
+    /// Wrapped AXP2101 driver (owns a shared-bus handle).
+    pmic: Axp2101<I>,
+    /// Instant the current press started, if the button is held.
+    press_started: Option<Instant>,
+    /// Whether the long-press toggle already fired for this hold.
+    long_press_fired: bool,
+}
+
+impl<I: AsyncI2c> ButtonPoller<I> {
+    /// Wrap a bus handle with the AXP2101 driver. Does not touch the bus.
+    #[must_use]
+    pub const fn new(bus: I) -> Self {
+        Self {
+            pmic: Axp2101::new(bus),
+            press_started: None,
+            long_press_fired: false,
+        }
     }
-    defmt::info!(
-        "AXP2101 button: edge IRQs enabled; polling @ {=u64} ms tick, long-press @ {=u64} ms",
-        POLL_PERIOD_MS,
-        LONG_PRESS_MS,
-    );
 
-    let mut press_started: Option<Instant> = None;
-    let mut long_press_fired = false;
+    /// Enable the press- and release-edge IRQs. Returns `true` on
+    /// success; the hub disables the button slot on `false`.
+    pub async fn init(&mut self) -> bool {
+        if let Err(e) = self.pmic.enable_power_key_edge_irqs().await {
+            defmt::error!(
+                "AXP2101 button: enable edge IRQs failed ({}); power button disabled",
+                defmt::Debug2Format(&e),
+            );
+            false
+        } else {
+            defmt::info!(
+                "AXP2101 button: edge IRQs enabled; polling @ {=u64} ms tick, long-press @ {=u64} ms",
+                POLL_PERIOD_MS,
+                LONG_PRESS_MS,
+            );
+            true
+        }
+    }
 
-    loop {
-        match pmic.take_power_key_edges().await {
+    /// Poll one status snapshot and route any press/release edges.
+    pub async fn poll(&mut self) {
+        match self.pmic.take_power_key_edges().await {
             Ok((press, release)) => {
                 if press {
-                    press_started = Some(Instant::now());
-                    long_press_fired = false;
+                    self.press_started = Some(Instant::now());
+                    self.long_press_fired = false;
                 }
 
                 // While the button is held: check whether the
@@ -81,8 +107,8 @@ pub async fn run_button_loop<I: AsyncI2c>(bus: I) -> ! {
                 // immediate feedback the moment the user has held
                 // long enough — the existing tap pipeline never sees
                 // this press because release is still in the future.
-                if let Some(started) = press_started
-                    && !long_press_fired
+                if let Some(started) = self.press_started
+                    && !self.long_press_fired
                     && started.elapsed().as_millis() >= LONG_PRESS_MS
                 {
                     // Read the canonical state from the snapshot rather
@@ -95,12 +121,12 @@ pub async fn run_button_loop<I: AsyncI2c>(bus: I) -> ! {
                     defmt::info!("AXP2101 button: long-press → camera_mode={=bool}", next);
                     crate::net::snapshot::update_camera_mode(next);
                     CAMERA_MODE_SIGNAL.signal(next);
-                    long_press_fired = true;
+                    self.long_press_fired = true;
                 }
 
                 if release {
-                    let duration_ms = press_started.map_or(0, |t| t.elapsed().as_millis());
-                    if !long_press_fired {
+                    let duration_ms = self.press_started.map_or(0, |t| t.elapsed().as_millis());
+                    if !self.long_press_fired {
                         defmt::debug!(
                             "AXP2101 button: short-press ({=u64} ms) → TAP_SIGNAL",
                             duration_ms,
@@ -111,8 +137,8 @@ pub async fn run_button_loop<I: AsyncI2c>(bus: I) -> ! {
                         // reach the touchscreen.
                         crate::sleep::wake_if_sleeping();
                     }
-                    press_started = None;
-                    long_press_fired = false;
+                    self.press_started = None;
+                    self.long_press_fired = false;
                 }
             }
             Err(e) => defmt::warn!(
@@ -120,13 +146,5 @@ pub async fn run_button_loop<I: AsyncI2c>(bus: I) -> ! {
                 defmt::Debug2Format(&e),
             ),
         }
-        Timer::after(Duration::from_millis(POLL_PERIOD_MS)).await;
-    }
-}
-
-/// Idle loop for the post-failure path.
-async fn park() -> ! {
-    loop {
-        Timer::after(Duration::from_secs(60)).await;
     }
 }

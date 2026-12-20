@@ -1,4 +1,4 @@
-//! `Si12T` body-touch task.
+//! `Si12T` body-touch poller.
 //!
 //! Polls the back-of-head 3-zone capacitive controller over the shared
 //! I²C0 bus at the same 50 ms cadence the M5Stack reference firmware
@@ -8,60 +8,85 @@
 //!
 //! Continuous state, not edges — modifiers / skills do their own
 //! tap / hold / swipe detection on top.
+//!
+//! Driven by the firmware's sensor hub ([`crate::sensor_hub`]), which
+//! calls [`BodyTouchPoller::init`] once at boot, waits
+//! [`POST_INIT_SETTLE_MS`], then calls [`BodyTouchPoller::poll`] every
+//! [`POLL_PERIOD_MS`].
 
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
-use embassy_time::{Delay, Duration, Timer};
+use embassy_time::Delay;
 use embedded_hal_async::i2c::I2c as AsyncI2c;
 use si12t::{Intensity, Si12t};
 use stackchan_core::BodyTouch;
 
-/// Latest body-touch reading: body-touch task → render task.
+/// Latest body-touch reading: body-touch poller → render task.
 ///
-/// The task replaces the value once per poll. Render-side `try_take`
+/// The poller replaces the value once per poll. Render-side `try_take`
 /// drops misses (latest wins) — same Signal pattern as the other
 /// sensor tasks.
 pub static BODY_TOUCH_SIGNAL: Signal<CriticalSectionRawMutex, BodyTouch> = Signal::new();
 
-/// Poll cadence — matches the M5Stack reference body-touch task.
-const POLL_PERIOD_MS: u64 = 50;
+/// Poll cadence — matches the M5Stack reference body-touch task. Public
+/// so the sensor hub schedules this poller at the same cadence.
+pub const POLL_PERIOD_MS: u64 = 50;
 
-/// `Si12T` post-init settle. The reference task waits this long after
-/// `si12t_setup` before the first read; the chip is in an undefined
-/// state until then and reports `0xFF` / `0x3F`.
-const POST_INIT_SETTLE_MS: u64 = 200;
-
-/// Drive the `Si12T` body-touch polling loop.
+/// `Si12T` post-init settle: 200 ms.
 ///
-/// Takes an owned I²C device so the task outlives any stack frame in
-/// `main`. Init failures log at `warn` and the loop continues — bus
-/// errors at poll time also log + skip, never panic. A stuck `Si12T`
-/// must not blank the face.
-pub async fn run_body_touch_loop<I: AsyncI2c>(bus: I) -> ! {
-    let mut chip = Si12t::new(bus);
-    let mut delay = Delay;
-    if let Err(e) = chip.init(&mut delay).await {
-        defmt::warn!(
-            "Si12T: init failed — body-touch will publish stale defaults: {}",
-            defmt::Debug2Format(&e),
-        );
-    } else {
-        defmt::info!(
-            "Si12T: body-touch task ready (poll {=u64} ms)",
-            POLL_PERIOD_MS
-        );
-    }
-    Timer::after_millis(POST_INIT_SETTLE_MS).await;
+/// The reference task waits this long after `si12t_setup` before the
+/// first read; the chip is in an undefined state until then and reports
+/// `0xFF` / `0x3F`. Public so the sensor hub delays this poller's first
+/// slot by the same amount.
+pub const POST_INIT_SETTLE_MS: u64 = 200;
 
-    loop {
-        match chip.read_touch().await {
+/// `Si12T` poller driven by the sensor hub.
+pub struct BodyTouchPoller<I> {
+    /// Wrapped `Si12T` driver (owns a shared-bus handle).
+    chip: Si12t<I>,
+}
+
+impl<I: AsyncI2c> BodyTouchPoller<I> {
+    /// Wrap a bus handle with the `Si12T` driver. Does not touch the bus.
+    #[must_use]
+    pub const fn new(bus: I) -> Self {
+        Self {
+            chip: Si12t::new(bus),
+        }
+    }
+
+    /// Run the chip's init sequence. Returns `true` on success.
+    ///
+    /// A failure logs at `warn` and returns `false`; the hub still
+    /// polls afterwards because the old loop kept going on the stale
+    /// default registers — a stuck init must never blank the face.
+    pub async fn init(&mut self) -> bool {
+        let mut delay = Delay;
+        if let Err(e) = self.chip.init(&mut delay).await {
+            defmt::warn!(
+                "Si12T: init failed — body-touch will publish stale defaults: {}",
+                defmt::Debug2Format(&e),
+            );
+            false
+        } else {
+            defmt::info!(
+                "Si12T: body-touch task ready (poll {=u64} ms)",
+                POLL_PERIOD_MS
+            );
+            true
+        }
+    }
+
+    /// Read the current touch state and publish it.
+    ///
+    /// Any contact also wakes the avatar — pressing the back-of-head
+    /// pads is the most natural way to rouse a sleeping desk-toy.
+    pub async fn poll(&mut self) {
+        match self.chip.read_touch().await {
             Ok(touch) => {
                 let left = intensity_u8(touch.intensity.0);
                 let centre = intensity_u8(touch.intensity.1);
                 let right = intensity_u8(touch.intensity.2);
                 crate::net::snapshot::update_body_touch(left, centre, right);
-                // Any body-touch contact wakes the avatar — pressing
-                // the back-of-head pads is the most natural way to
-                // rouse a sleeping desk-toy.
                 if left + centre + right > 0 {
                     crate::sleep::wake_if_sleeping();
                 }
@@ -73,7 +98,6 @@ pub async fn run_body_touch_loop<I: AsyncI2c>(bus: I) -> ! {
             }
             Err(e) => defmt::warn!("Si12T: read_touch failed: {}", defmt::Debug2Format(&e),),
         }
-        Timer::after(Duration::from_millis(POLL_PERIOD_MS)).await;
     }
 }
 

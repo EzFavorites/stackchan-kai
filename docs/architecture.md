@@ -52,17 +52,26 @@ into `entity.perception` / `entity.input`, calls
 
 ```
                   ┌─────────────┐
-   touch ────────▶│             │
+   sensor_hub ───▶│             │
+   (I²C0: touch,  │             │
+    body touch,   │             │
+    IMU, ambient, │             │
+    power button, │             │
+    battery, LED) │             │
    IR    ────────▶│             │
-   IMU   ────────▶│             │
-   ambient ──────▶│  render     │──▶ LCD (mipidsi blit)
-   power ────────▶│  (30 FPS)   │──▶ pose Signal ──▶ head_task ──▶ SCServo
-   audio RMS ────▶│             │──▶ LED frame Signal ──▶ led_task ──▶ PY32
-   camera ───────▶│             │──▶ chirp queue ──▶ audio TX
+   audio RMS ────▶│  render     │──▶ LCD (mipidsi blit)
+   camera ───────▶│  (30 FPS)   │──▶ pose Signal ──▶ head_task ──▶ SCServo
+                  │             │──▶ LED frame Signal ──▶ sensor_hub ──▶ PY32
+                  │             │──▶ chirp queue ──▶ audio TX
                   └─────────────┘
                          │
                          └──▶ heartbeat → watchdog (5 s poll)
 ```
+
+All periodic internal-I²C0 consumers (touch, body touch, BMI270 IMU,
+LTR-553 ambient, AXP2101 button/battery, PY32 LED sink) are polled by
+the single `sensor_hub_task` on per-device fixed-grid deadlines; see
+`docs/esp-sr-architecture-and-crash-diagnosis.md` §15.5.
 
 Producers publish via `Signal::signal(value)`; the render task drains
 via `try_take()` once per frame. Latest-wins: producers signal at any

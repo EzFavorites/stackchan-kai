@@ -1,4 +1,4 @@
-//! AXP2101 battery / power-monitor polling task.
+//! AXP2101 battery / power-monitor poller.
 //!
 //! Polls the PMIC at 1 Hz for battery `SoC` percent and USB-power
 //! presence, publishing both as one [`PowerStatus`] struct on
@@ -9,8 +9,11 @@
 //! bit suppresses the Sleepy override while the unit is charging.
 //!
 //! The AXP2101 is already initialised (`init_cores3`) by the main
-//! boot sequence — this task only consumes the chip via reads and
+//! boot sequence — this poller only consumes the chip via reads and
 //! never touches LDO / battery-detect config.
+//!
+//! Driven by the firmware's sensor hub ([`crate::sensor_hub`]), which
+//! schedules [`PowerPoller::poll`] every [`POLL_PERIOD_MS`].
 //!
 //! Failure mode: I²C read errors log at `warn` and we keep polling.
 //! A persistently-failing AXP2101 means `POWER_STATUS_SIGNAL` never
@@ -21,7 +24,6 @@
 
 use axp2101::Axp2101;
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
-use embassy_time::{Duration, Timer};
 use embedded_hal_async::i2c::I2c as AsyncI2c;
 
 /// Snapshot of the AXP2101 power state, published once per poll tick.
@@ -37,51 +39,68 @@ pub struct PowerStatus {
     pub usb_power: bool,
 }
 
-/// Latest [`PowerStatus`] reading, single-producer (this task) →
+/// Latest [`PowerStatus`] reading, single-producer (this poller) →
 /// single-consumer (the render task's drain at the top of each tick).
 ///
 /// Latest-wins matches the consumer's need: a render task that misses
 /// one publish should see the next one, not a backlog.
 pub static POWER_STATUS_SIGNAL: Signal<CriticalSectionRawMutex, PowerStatus> = Signal::new();
 
-/// Poll cadence. The AXP2101's gauge register only changes on the
-/// minute-scale during normal discharge — 1 Hz is luxurious for
-/// charge-tracking and lets the modifier react within ~1 s of a
-/// threshold crossing or USB plug/unplug without spamming the bus.
-const POLL_PERIOD_MS: u64 = 1_000;
+/// Poll cadence: 1 s.
+///
+/// The AXP2101's gauge register only changes on the minute-scale during
+/// normal discharge — 1 Hz is luxurious for charge-tracking and lets
+/// the modifier react within ~1 s of a threshold crossing or USB
+/// plug/unplug without spamming the bus. Public so the sensor hub
+/// schedules this poller at the same cadence.
+pub const POLL_PERIOD_MS: u64 = 1_000;
 
-/// Run the AXP2101 battery-monitor loop forever. `init_cores3` must
-/// have already run on this bus — that's wired up in the main boot
-/// sequence before any task spawns.
-pub async fn run_power_loop<I: AsyncI2c>(bus: I) -> ! {
-    let mut pmic = Axp2101::new(bus);
-    defmt::info!(
-        "AXP2101 power monitor: polling battery + USB @ {=u64} ms tick",
-        POLL_PERIOD_MS,
-    );
+/// AXP2101 battery-monitor poller driven by the sensor hub.
+pub struct PowerPoller<I> {
+    /// Wrapped AXP2101 driver (owns a shared-bus handle).
+    pmic: Axp2101<I>,
+    /// Last published reading; diagnostic log only fires on change.
+    last_published: Option<PowerStatus>,
+}
 
-    // Track last-published so the diagnostic log emits only on change
-    // (otherwise this would log every poll tick).
-    let mut last_published: Option<PowerStatus> = None;
-    loop {
+impl<I: AsyncI2c> PowerPoller<I> {
+    /// Wrap a bus handle with the AXP2101 driver. Does not touch the
+    /// bus; `init_cores3` already ran during board bring-up.
+    #[must_use]
+    pub const fn new(bus: I) -> Self {
+        Self {
+            pmic: Axp2101::new(bus),
+            last_published: None,
+        }
+    }
+
+    /// Log the boot banner once. Separate from [`Self::poll`] so the
+    /// message appears during hub start-up, as it did when this was a
+    /// standalone task.
+    pub fn announce(&self) {
+        defmt::info!(
+            "AXP2101 power monitor: polling battery + USB @ {=u64} ms tick",
+            POLL_PERIOD_MS,
+        );
+    }
+
+    /// Read battery + USB state once and publish on change.
+    pub async fn poll(&mut self) {
         crate::watchdog::POWER.beat();
-        let Some(status) = read_status(&mut pmic).await else {
-            Timer::after(Duration::from_millis(POLL_PERIOD_MS)).await;
-            continue;
+        let Some(status) = read_status(&mut self.pmic).await else {
+            return;
         };
 
         POWER_STATUS_SIGNAL.signal(status);
 
-        if last_published != Some(status) {
+        if self.last_published != Some(status) {
             defmt::info!(
                 "AXP2101: battery {=u8}%, USB {=bool}",
                 status.battery_percent,
                 status.usb_power,
             );
-            last_published = Some(status);
+            self.last_published = Some(status);
         }
-
-        Timer::after(Duration::from_millis(POLL_PERIOD_MS)).await;
     }
 }
 

@@ -1,84 +1,108 @@
-//! LED-ring transport task.
+//! LED-ring output-sink poller.
 //!
 //! Owns the `py32::Py32` driver for the 12× WS2812C ring on CoreS3.
 //! Drains [`LED_FRAME_SIGNAL`] at 30 Hz and pushes each frame to the
 //! PY32 IO expander, which fans out WS2812 timing internally. The
 //! render task (the authoritative owner of `Avatar`) runs
 //! `stackchan_core::render_leds` after the modifier stack and publishes
-//! into the signal — this task is pure transport.
+//! into the signal — this module is pure transport.
+//!
+//! Driven by the firmware's sensor hub ([`crate::sensor_hub`]), which
+//! calls [`LedPoller::init`] at boot and then [`LedPoller::poll`] every
+//! [`POLL_PERIOD_MS`].
 //!
 //! ## Boot
 //!
-//! On first entry the task runs a brief fade-in from black to the
+//! [`LedPoller::poll`] runs a brief fade-in from black to the
 //! Neutral palette peak (~250 ms, 8 steps) so there's no harsh LED
 //! flash at power-up, and so "boot completed cleanly" has a visible
-//! signal even if the LCD is slow to light.
+//! signal even if the LCD is slow to light. Once the fade completes,
+//! each slot drains the latest published frame.
 //!
 //! ## Error handling
 //!
-//! Every I²C transaction failure is logged at `warn` and the loop
+//! Every I²C transaction failure is logged at `warn` and the slot
 //! continues. A briefly absent PY32 shouldn't drag the rest of the
 //! firmware down — modifiers, head motion, and the LCD render task
 //! keep running whether or not the ring is alive.
 
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
-use embassy_time::{Duration, Timer};
+use embedded_hal_async::i2c::I2c as AsyncI2c;
 use stackchan_core::{Entity, Instant, LED_COUNT, LedFrame, render_leds};
 
-use crate::board::SharedI2c;
-
-/// Latest `LedFrame`, render task → led task.
+/// Latest `LedFrame`, render task → LED poller.
 ///
 /// Latest-wins semantics: the render task publishes every tick via
-/// [`Signal::signal`], which overwrites any un-consumed value. The led
-/// task drains with [`Signal::try_take`] and ships the frame over I²C.
+/// [`Signal::signal`], which overwrites any un-consumed value. The
+/// poller drains with [`Signal::try_take`] and ships the frame over I²C.
 /// Dropped frames are fine — the next one is already in flight.
 ///
 /// The render task publishes unconditionally; during the boot fade-in
-/// the led task simply doesn't call `try_take`, so published values
+/// the poller simply doesn't call `try_take`, so published values
 /// are overwritten until fade completes. No gating flag needed.
 pub static LED_FRAME_SIGNAL: Signal<CriticalSectionRawMutex, LedFrame> = Signal::new();
 
 /// Number of fade-in steps from black to Neutral palette peak. 8 steps
-/// over 250 ms lands one step per ~31 ms, matching the 30 Hz cadence
-/// of the main render loop.
+/// over one slot per ~33 ms lands one step per frame, matching the
+/// 30 Hz cadence of the main render loop.
 const FADE_STEPS: u8 = 8;
-/// Total duration of the boot fade-in, in milliseconds.
-const FADE_TOTAL_MS: u64 = 250;
-/// LED ring push rate after fade-in. Matches the LCD render task.
-const PUSH_RATE_HZ: u64 = 30;
 
-/// Run the LED-ring transport loop forever. Spawned from `main` as an
-/// embassy task.
-pub async fn run_led_loop(i2c: SharedI2c) -> ! {
-    let mut py = py32::Py32::new(i2c);
+/// Steady-state LED push cadence (30 Hz, rounded to whole ms). Also the
+/// spacing between boot fade steps. Public so the sensor hub schedules
+/// this poller at the same cadence.
+pub const POLL_PERIOD_MS: u64 = 33;
 
-    // Set LED count once. Failure here isn't fatal — the PY32 might be
-    // sluggish on the first write; we'll retry implicitly on the next
-    // bulk-write call (the count field stays at its last value).
-    let count = u8::try_from(LED_COUNT).unwrap_or(u8::MAX);
-    if let Err(e) = py.set_led_count(count).await {
-        defmt::warn!("PY32: set_led_count failed: {}", defmt::Debug2Format(&e));
-    } else {
-        defmt::info!("PY32: LED count set to {=u8}", count);
+/// LED-ring poller driven by the sensor hub.
+pub struct LedPoller<B> {
+    /// Wrapped PY32 driver (owns a shared-bus handle).
+    py: py32::Py32<B>,
+    /// Next boot fade step (`0..=FADE_STEPS`); `FADE_STEPS` means the
+    /// fade is done and steady-state frame pushes begin.
+    fade_step: u8,
+}
+
+impl<B: AsyncI2c> LedPoller<B> {
+    /// Wrap a bus handle with the PY32 driver. Does not touch the bus.
+    #[must_use]
+    pub const fn new(bus: B) -> Self {
+        Self {
+            py: py32::Py32::new(bus),
+            fade_step: 0,
+        }
     }
 
-    // Boot fade-in: black → Neutral palette at peak brightness.
-    let target = neutral_peak_frame();
-    for step in 1..=FADE_STEPS {
-        let faded = scale_frame(&target, step, FADE_STEPS);
-        push_frame(&mut py, &faded).await;
-        Timer::after(Duration::from_millis(FADE_TOTAL_MS / u64::from(FADE_STEPS))).await;
+    /// Configure the LED count once at boot. Non-fatal — see the
+    /// module docs for the degraded behaviour.
+    pub async fn init(&mut self) {
+        // Set LED count once. Failure here isn't fatal — the PY32 might be
+        // sluggish on the first write; we'll retry implicitly on the next
+        // bulk-write call (the count field stays at its last value).
+        let count = u8::try_from(LED_COUNT).unwrap_or(u8::MAX);
+        if let Err(e) = self.py.set_led_count(count).await {
+            defmt::warn!("PY32: set_led_count failed: {}", defmt::Debug2Format(&e));
+        } else {
+            defmt::info!("PY32: LED count set to {=u8}", count);
+        }
     }
-    defmt::info!("LED ring: boot fade complete, joining render pipeline");
 
-    // Steady-state: drain the signal at 30 Hz and push whatever the
-    // render task published. If nothing was published this tick, skip
-    // the wire write — the ring holds the last frame.
-    loop {
-        Timer::after(Duration::from_hz(PUSH_RATE_HZ)).await;
+    /// One scheduled slot: advance the boot fade while it lasts, then
+    /// push whatever the render task published since the previous slot.
+    pub async fn poll(&mut self) {
+        if self.fade_step < FADE_STEPS {
+            let target = neutral_peak_frame();
+            let faded = scale_frame(&target, self.fade_step + 1, FADE_STEPS);
+            push_frame(&mut self.py, &faded).await;
+            self.fade_step += 1;
+            if self.fade_step == FADE_STEPS {
+                defmt::info!("LED ring: boot fade complete, joining render pipeline");
+            }
+            return;
+        }
+        // Steady state: drain the signal and push whatever the render
+        // task published. If nothing was published this slot, skip the
+        // wire write — the ring holds the last frame.
         if let Some(frame) = LED_FRAME_SIGNAL.try_take() {
-            push_frame(&mut py, frame.as_u16_slice()).await;
+            push_frame(&mut self.py, frame.as_u16_slice()).await;
         }
     }
 }

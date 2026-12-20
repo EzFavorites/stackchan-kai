@@ -665,3 +665,34 @@ tmux kill-session -t scfmr
   - 新临时探针：`camera: perf ... cascade_slices={} cascade_slice_max_us={}`（验证切片时长与总延迟用，待上板后与其它探针一并清理）。
 - **测试与门禁**：`tracker` 新增 `centroid_scan_slices_match_one_shot`（预算 1 窗口逐片驱动，与整段结果一致，并验证 `into_parts` 后 scratch 可复用）与 `centroid_scan_begin_returns_scratch_on_invalid_frame`；`cargo test -p tracker` 55 passed；固件 `cargo +esp clippy --release -- -D warnings` 通过（仅既有 unknown-lint 警告）。`face_bench` 示例存在既有 `I2cDevice` 类型错误（此前 SharedI2c 改造遗留），与本改动无关。
 - **待上板验证**：预期 `camera: perf` 的 `cascade_slice_max_us` 应 ≤ ~5 ms（按此调整 `CASCADE_SLICE_WINDOWS`），`wake-word: consuming` 的 `wait_max_us` 应从 180–660 ms 降到 ~十几 ms，`lagged` 保持 0，`cascade_us_avg` 总耗时仍 ~200–350 ms；若 `frame_ms` 因去掉同步 cascade 后帧率升高导致 core 1 吃紧，再评估限制 camera 帧率或调整片预算。
+
+### 15.5 合并 I²C 轮询任务：单任务 `sensor_hub` + 可恢复 BMI270 初始化（2026-12-20 深夜，未上板）
+
+- **动机**：此前 7 个 embassy 任务（touch 16 ms、IMU 10 ms、LED 33 ms、body touch 50 ms、power button 50 ms、ambient 500 ms、power 1 s）各自持有 `SharedI2c` 句柄、各自按 `Timer::after` 唤醒，在 core 0 上并行争 FIFO ticket 锁与执行器调度；`BMI270::init()` 内部连续 1 s 左右（soft-reset/power-conf 等待 + 1 KiB blob 分块写）独占一次 `.await` 而不让出，拖住整条总线。本轮按“先把已在代码里的修复 → 分片化 camera cascade → 视 blit 实测决定 DMA/80 MHz → 合并 I²C 轮询任务 → 最后再考虑音频迁核”的顺序完成合并，**未上板验证**（USB 于 22:39 后离线）。
+- **可恢复 BMI270 初始化状态机（`crates/bmi270/src/lib.rs`）**：
+  - 新增公开类型 `InitProgress::{Continue, WaitMicros(u32), Complete}`、`InitMachine<B>`（`new(imu)` / `address()` / `step().await -> Result<InitProgress, Error<B::Error>>` / `into_bmi270()`），内部 `InitState::{ChipId, SoftReset, PwrConf, InitCtrl, Chunk(u16), InitCtrl1, PollStatus{attempts_left}, Configure(u8), Done}`。
+  - 每一步只做一次总线事务（或一个固定延时），`step()` 立即返回 `WaitMicros`/`Continue` 交还调用方；`Chunk` 用 `CONFIG_FILE.as_chunks::<BLOB_CHUNK_BYTES>()`，越界报 `InitTimeout`；`PollStatus` 用 `REG_INTERNAL_STATUS & 0x0F == 0x01` 判定，轮询预算 `INIT_POLL_MAX_ATTEMPTS = 15` × `INIT_POLL_DELAY_US = 20_000`（原 `INIT_POLL_DELAY_MS` 派生）。
+  - 原 `Bmi270::init()` 改为对同一 `step()` 的循环（`Continue` 继续、`WaitMicros` 调 `delay_us`、`Complete` 返回），行为与旧版逐事务、逐延时一致，避免两份 init 逻辑。
+  - 宿主测试：`init_machine_matches_blocking_init_wire_trace_and_waits`（与阻塞 init 的写/读/延时序列逐项相等，共 67 次延时等待）、`init_machine_exhausts_poll_budget_after_max_attempts`（15 次 20 ms 后 `InitTimeout`）。`cargo test -p bmi270` 19 passed + doctest。
+- **设备模块改为 Poller 模式**（均在 `crates/stackchan-firmware/src/`）：
+  - `touch.rs` → `TouchPoller`（`probe()` 读 vendor ID + 启动日志；`poll()` 上升沿 → `TAP_SIGNAL`），`POLL_PERIOD_MS = 16`。
+  - `body_touch.rs` → `BodyTouchPoller`（`init() -> bool`；`poll()` → `BODY_TOUCH_SIGNAL`），`POLL_PERIOD_MS = 50`、`POST_INIT_SETTLE_MS = 200`。
+  - `ambient.rs` → `AmbientPoller`（`init() -> bool`，失败禁用环境光驱动行为；`poll()` → watchdog beat + `AMBIENT_LUX_SIGNAL`），`POLL_PERIOD_MS = 500`。
+  - `button.rs` → `ButtonPoller`（`init() -> bool` 使能电源键边沿 IRQ；`poll()` 短按 → `TAP_SIGNAL`、≥600 ms 长按 → `CAMERA_MODE_SIGNAL`），`POLL_PERIOD_MS = 50`。
+  - `power.rs` → `PowerPoller`（`announce()` 打原启动横幅；`poll()` → watchdog beat + `POWER_STATUS_SIGNAL`，变化时 info），`POLL_PERIOD_MS = 1_000`。
+  - `leds.rs` → `LedPoller`（`init()` 设置灯数；`poll()` 前 8 次 33 ms 槽位做开机渐亮，第 8 步打印 `LED ring: boot fade complete`，之后 `try_take` `LED_FRAME_SIGNAL` 推帧），`POLL_PERIOD_MS = 33`。
+  - `imu.rs` → `ImuPoller`（`poll()` → watchdog beat + `IMU_SIGNAL` + 既有 `imu: perf` 临时探针），`POLL_PERIOD_MS = 10`、`INIT_MAX_ATTEMPTS = 3`、`INIT_RETRY_COOLDOWN_MS = 200`；原 `run_imu_loop`（含 `Bmi270::detect`/重试/park）删除，移交 hub。
+  - 所有周期常量改为 `pub const POLL_PERIOD_MS: u64`；原 `run_*_loop` 全部删除（`examples/` 无引用）。
+- **`sensor_hub.rs`（新建）**：
+  - `Hub::boot(bus)` 按固定顺序执行一次：touch prober → body touch init（`due = now + 200 ms` 稳定期）→ ambient init（失败 `None`）→ button init（失败 `None`）→ LED init → power `announce()` → `Bmi270::detect`（成功 `ImuSlot::Init{machine: InitMachine::new(imu), due_ms: now, attempt: 1}`，失败 `ImuSlot::Disabled`）。
+  - `ImuSlot::{Init, Ready, Disabled}`：`service_imu` 以 `mem::replace` 移出状态，`step()` 的 `Continue` → 立即再排（`due=now`）、`WaitMicros(us)` → `due = now + ceil(us/1000)`、`Complete` → info `BMI270: init complete — polling @ …` 并转 `ImuPoller::new(into_bmi270())` 当前刻即 poll；`Err` 且 `attempt < 3` → 冷却 200 ms 后 `InitMachine::new(into_bmi270())` 重试（每次从 soft-reset 重来），否则日志禁用并转 `Disabled`。
+  - 调度：`next_grid_deadline(prev, period, now)` 按 `prev + period` 推进，若已落后则跳过整周期落到 `now` 之后第一个网格点（不追赶突发）；循环 `service_due(now)` → `next_deadline_ms()` → `if next > now { Timer::after(next - now).await }`，所有到期槽位在同一轮服务，等待期无任何固定 tick 唤醒。
+  - 同轮优先级：IMU（10 ms，~1.4 ms 总线）→ touch → button → body touch → LED（~3 ms 写）→ ambient → power；某槽在较早槽的 await 期间到期时，下一轮立即服务（`next <= now` 不睡眠）。
+- **`main.rs` / `lib.rs`**：删除 `touch_task`、`body_touch_task`、`imu_task`、`ambient_task`、`button_task`、`led_task`、`power_task` 七个任务与 spawn，改为单个 `sensor_hub_task(&'static SharedI2cBus)`（`lib.rs` 导出 `pub mod sensor_hub`）；去掉不再使用的 `button` 导入。稀有总线使用者（RTC/SNTP、音频 codec init、core 1 相机 SCCB init）仍走 `SharedI2c` 的 ticket lock。
+- **行为差异（待上板确认）**：
+  - 启动阶段不再有 7 个任务的并发首轮；touch/ambient/button/led/power 首次 poll 紧接 `boot()` 后执行，body touch 在 200 ms 后，BMI270 init 以 hub 槽位推进（每步至多一条 ~1 ms 级事务或 20 ms 等待），理论 `BMI270: init complete` 从原 ~8 s 提前到 ~1 s 量级，且期间其他传感器仍持续轮询。
+  - LED 渐亮固定为 8 × 33 ms ≈ 264 ms（hub 启动后），首个渐变帧偏移约 33 ms；其余设备周期相位归零到 hub 启动时刻。
+  - `Si12T` init 仍忽略返回值并持续 poll（与原行为一致）；ambient/button init 失败仅禁用对应槽位，日志文本保持原样（`boot.txt` golden 期望不变）。
+  - IMU 的 `Instance` 通过 `InitMachine::into_bmi270()` 保持同一驱动对象，重试不重新分配。
+- **门禁**：`cargo test -p bmi270`（19 + doctest）通过；`cargo test --workspace --exclude stackchan-firmware --all-features` 全套通过；固件 `cargo +esp clippy --release -- -D warnings` 通过（仅既有依赖 crate unknown-lint 警告）；改动文件 `rustfmt --edition 2024 --check` 干净。
+- **明日上板验证清单**：USB 恢复后 `SCFMR_LOG=/tmp/scfmr-r11.log just fmr-agent` soak ≥100 s，核对：`tests/golden/boot.txt` 与 `just verify-boot`；`BMI270: init complete` 时间与 `imu: perf`；`watchdog`（imu/head/ambient/power）无告警；`render: perf`、`camera: perf`（`cascade_slice_max_us`/`frame_ms`）、`wake-word: consuming`（`wait_max_us`、`lagged=0`）、`read_pose timed out=0`、`PANIC/ERROR=0`；触摸/LED 渐亮、体感、环境光、电量、长按切相机模式回归；通过后清理全部临时埋点（`main.rs` heap/render perf、`camera.rs` perf、`wake_word.rs` heap/perf + `allow(too_many_lines)`、`wifi.rs` heap、`imu.rs` perf）再重烧默认日志复测。

@@ -1,4 +1,4 @@
-//! LTR-553 ambient-light polling task.
+//! LTR-553 ambient-light poller.
 //!
 //! Polls the chip at 2 Hz (plenty for ambient — the human eye doesn't
 //! adapt fast enough to care about higher rates) and publishes the
@@ -6,50 +6,75 @@
 //! drains the signal, writes `avatar.ambient_lux`, and runs
 //! [`stackchan_core::modifiers::EmotionFromAmbient`].
 //!
+//! Driven by the firmware's sensor hub ([`crate::sensor_hub`]), which
+//! calls [`AmbientPoller::init`] once at boot and then schedules
+//! [`AmbientPoller::poll`] every [`POLL_PERIOD_MS`].
+//!
 //! ## Boot probe
 //!
-//! Reads `PART_ID` once at startup and logs the outcome. An unexpected
-//! part identifier logs at `warn`; I²C transport failures log at
-//! `error` and drop the task into an idle loop. The rest of the
-//! firmware keeps running — ambient-driven behavior silently
-//! degrades into "never sleepy" without affecting touch, pickup, or
-//! the render stack.
+//! [`AmbientPoller::init`] runs the init sequence and logs the outcome.
+//! An init failure logs at `error` and returns `false`; the hub then
+//! disables this poller's slot. The rest of the firmware keeps running
+//! — ambient-driven behavior silently degrades into "never sleepy"
+//! without affecting touch, pickup, or the render stack.
 
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
-use embassy_time::{Duration, Timer};
 use embedded_hal_async::i2c::I2c as AsyncI2c;
 use ltr553::Ltr553;
 
-/// Latest ambient-light reading: ambient task → render task. Lux only
+/// Latest ambient-light reading: ambient poller → render task. Lux only
 /// — the render-side consumer doesn't care about raw channels (those
 /// are available via `examples/ambient_bench.rs` for calibration).
 pub static AMBIENT_LUX_SIGNAL: Signal<CriticalSectionRawMutex, f32> = Signal::new();
 
-/// Poll cadence. 500 ms matches the LTR-553's default measurement
-/// rate (the chip updates its internal channels every 500 ms), so
-/// reading faster just returns duplicates.
-const POLL_PERIOD_MS: u64 = 500;
+/// Poll cadence: 500 ms.
+///
+/// Matches the LTR-553's default measurement rate (the chip updates
+/// its internal channels every 500 ms), so reading faster just returns
+/// duplicates. Public so the sensor hub schedules this poller at the
+/// same cadence.
+pub const POLL_PERIOD_MS: u64 = 500;
 
-/// Run the LTR-553 init sequence then loop forever publishing lux
-/// values.
-pub async fn run_ambient_loop<I: AsyncI2c>(bus: I) -> ! {
-    let mut als = Ltr553::new(bus);
+/// LTR-553 poller driven by the sensor hub.
+pub struct AmbientPoller<I> {
+    /// Wrapped LTR-553 driver (owns a shared-bus handle).
+    als: Ltr553<I>,
+}
 
-    if let Err(e) = als.init().await {
-        defmt::error!(
-            "LTR-553: init failed ({}); ambient-driven behaviors disabled",
-            defmt::Debug2Format(&e),
-        );
-        park().await;
+impl<I: AsyncI2c> AmbientPoller<I> {
+    /// Wrap a bus handle with the LTR-553 driver. Does not touch the bus.
+    #[must_use]
+    pub const fn new(bus: I) -> Self {
+        Self {
+            als: Ltr553::new(bus),
+        }
     }
-    defmt::info!(
-        "LTR-553: init complete — polling @ {=u64} ms tick",
-        POLL_PERIOD_MS,
-    );
 
-    loop {
+    /// Run the init sequence. Returns `true` on success; the hub
+    /// disables the ambient slot on `false`.
+    pub async fn init(&mut self) -> bool {
+        match self.als.init().await {
+            Ok(()) => {
+                defmt::info!(
+                    "LTR-553: init complete — polling @ {=u64} ms tick",
+                    POLL_PERIOD_MS,
+                );
+                true
+            }
+            Err(e) => {
+                defmt::error!(
+                    "LTR-553: init failed ({}); ambient-driven behaviors disabled",
+                    defmt::Debug2Format(&e),
+                );
+                false
+            }
+        }
+    }
+
+    /// Read one ambient-light sample and publish the lux estimate.
+    pub async fn poll(&mut self) {
         crate::watchdog::AMBIENT.beat();
-        match als.read_ambient().await {
+        match self.als.read_ambient().await {
             Ok(reading) => {
                 crate::net::snapshot::update_ambient_lux(reading.lux);
                 AMBIENT_LUX_SIGNAL.signal(reading.lux);
@@ -62,14 +87,5 @@ pub async fn run_ambient_loop<I: AsyncI2c>(bus: I) -> ! {
             }
             Err(e) => defmt::warn!("LTR-553: read failed: {}", defmt::Debug2Format(&e),),
         }
-        Timer::after(Duration::from_millis(POLL_PERIOD_MS)).await;
-    }
-}
-
-/// Idle loop for the post-failure path. Keeps the task alive without
-/// further bus traffic.
-async fn park() -> ! {
-    loop {
-        Timer::after(Duration::from_secs(60)).await;
     }
 }

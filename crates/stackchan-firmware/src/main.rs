@@ -27,8 +27,8 @@
 extern crate alloc;
 
 use stackchan_firmware::{
-    ambient, audio, ble, board, body_touch, button, camera, clock, event_log, framebuffer, head,
-    imu, ir, leds, net, power, sleep, storage, toast, touch, tracking_trace, wallclock, watchdog,
+    ambient, audio, ble, board, body_touch, camera, clock, event_log, framebuffer, head, imu, ir,
+    leds, net, power, sleep, storage, toast, touch, tracking_trace, wallclock, watchdog,
 };
 
 use board::{HeadDriverImpl, SharedI2c};
@@ -177,9 +177,8 @@ pub unsafe extern "C" fn sr_malloc_psram(size: usize) -> *mut u8 {
     // SAFETY: layout has non-zero size; allocation is from the PSRAM region
     // registered at boot. Header format mirrors esp-alloc::malloc exactly:
     // a 4-byte size prefix (align 4 guarantees the usize write is aligned).
-    let ptr = unsafe {
-        esp_alloc::HEAP.alloc_caps(esp_alloc::MemoryCapability::External.into(), layout)
-    };
+    let ptr =
+        unsafe { esp_alloc::HEAP.alloc_caps(esp_alloc::MemoryCapability::External.into(), layout) };
     if ptr.is_null() {
         return ptr;
     }
@@ -344,7 +343,10 @@ async fn blit_banded(display: &mut LcdDisplay, source: BlitSource<'_>) -> bool {
     while y < y1 {
         let rows = BLIT_BAND_ROWS.min(y1 - y);
         let band = Rectangle::new(
-            EgPoint::new(i32::try_from(x0).unwrap_or(0), i32::try_from(y).unwrap_or(0)),
+            EgPoint::new(
+                i32::try_from(x0).unwrap_or(0),
+                i32::try_from(y).unwrap_or(0),
+            ),
             Size::new(width, rows),
         );
         let res = match source {
@@ -935,10 +937,7 @@ async fn render_task(
             entity.mind.mood,
             entity.face.geometry,
         );
-        net::snapshot::update_battery(
-            entity.perception.battery_percent,
-            None,
-        );
+        net::snapshot::update_battery(entity.perception.battery_percent, None);
         // Push the latest snapshot to any connected SSE subscribers.
         // Throttled internally so a 30 Hz render doesn't firehose
         // GET /state/stream clients.
@@ -1313,49 +1312,17 @@ async fn head_task(mut driver: HeadDriverImpl) {
     }
 }
 
-/// FT6336U polling task. Wraps the shared I²C bus in a [`Ft6336u`]
-/// driver and delegates to [`touch::run_touch_loop`], which reads the
-/// vendor ID once at startup and then publishes rising-edge taps on
-/// [`touch::TAP_SIGNAL`]. The render task drains the signal and feeds
-/// it into the [`EmotionFromTouch`] modifier.
+/// Sensor-hub task. Single owner of every periodic internal-I²C0
+/// consumer: FT6336U touch, `Si12T` body touch, BMI270 IMU (advanced
+/// through its resumable init machine), LTR-553 ambient light, AXP2101
+/// power button and battery gauge, and the PY32 LED-ring output sink.
+/// Replaces the seven per-device tasks that used to contend for the
+/// bus and core-0 scheduler; see
+/// [`stackchan_firmware::sensor_hub`] for the schedule and degraded
+/// boot behaviour.
 #[embassy_executor::task]
-async fn touch_task(shared_i2c: SharedI2c) -> ! {
-    let touch = ft6336u::Ft6336u::new(shared_i2c);
-    touch::run_touch_loop(touch).await
-}
-
-/// `Si12T` body-touch polling task. Drives the back-of-head 3-zone pads
-/// at 50 ms cadence and publishes per-zone state on
-/// [`body_touch::BODY_TOUCH_SIGNAL`]. The render task drains it into
-/// `entity.perception.body_touch`; modifiers / skills do their own
-/// edge detection from there.
-#[embassy_executor::task]
-async fn body_touch_task(shared_i2c: SharedI2c) -> ! {
-    body_touch::run_body_touch_loop(shared_i2c).await
-}
-
-/// BMI270 IMU polling task. Wraps a second shared-bus handle onto the
-/// same internal I²C0 (the `embassy-embedded-hal` `I2cDevice` mutex
-/// serializes accesses automatically), runs the init sequence, and
-/// publishes samples on [`imu::IMU_SIGNAL`].
-#[embassy_executor::task]
-async fn imu_task(shared_i2c: SharedI2c) -> ! {
-    imu::run_imu_loop(shared_i2c).await
-}
-
-/// LTR-553 ambient-light polling task. Third consumer of the shared
-/// I²C0 bus. Publishes lux estimates on [`ambient::AMBIENT_LUX_SIGNAL`].
-#[embassy_executor::task]
-async fn ambient_task(shared_i2c: SharedI2c) -> ! {
-    ambient::run_ambient_loop(shared_i2c).await
-}
-
-/// AXP2101 power-button polling task. Fourth shared-I²C consumer.
-/// Forwards short-press edges to [`touch::TAP_SIGNAL`] so the power
-/// button behaves as a second tap source (cycle emotion + 30 s pin).
-#[embassy_executor::task]
-async fn button_task(shared_i2c: SharedI2c) -> ! {
-    button::run_button_loop(shared_i2c).await
+async fn sensor_hub_task(i2c_bus: &'static board::SharedI2cBus) -> ! {
+    stackchan_firmware::sensor_hub::run_sensor_hub(i2c_bus).await
 }
 
 /// IR RX task on the RMT peripheral. Decodes NEC-protocol frames
@@ -1366,22 +1333,6 @@ async fn ir_task(
     pin: esp_hal::peripherals::GPIO21<'static>,
 ) -> ! {
     ir::run_ir_loop(rmt, pin).await
-}
-
-/// LED-ring output-sink task. Drains [`leds::LED_FRAME_SIGNAL`] at
-/// 30 Hz and pushes each frame to the PY32 IO expander over the shared
-/// I²C0 bus. Runs a brief fade-in before joining the signal pipeline.
-#[embassy_executor::task]
-async fn led_task(shared_i2c: SharedI2c) -> ! {
-    leds::run_led_loop(shared_i2c).await
-}
-
-/// AXP2101 battery-monitor task. Polls the gauge register at 1 Hz
-/// and publishes the `SoC` percent on [`power::BATTERY_PERCENT_SIGNAL`]
-/// for the render task to drain into `entity.perception.battery_percent`.
-#[embassy_executor::task]
-async fn power_task(shared_i2c: SharedI2c) -> ! {
-    power::run_power_loop(shared_i2c).await
 }
 
 /// Audio task. Owns the I²S0 peripheral + DMA. Runs full bring-up
@@ -2061,32 +2012,16 @@ async fn main(spawner: Spawner) -> ! {
     if let Err(e) = spawner.spawn(head_task(board_io.head)) {
         defmt::panic!("spawn head_task failed: {}", defmt::Debug2Format(&e));
     }
-    if let Err(e) = spawner.spawn(touch_task(board_io.i2c)) {
-        defmt::panic!("spawn touch_task failed: {}", defmt::Debug2Format(&e));
-    }
-    if let Err(e) = spawner.spawn(body_touch_task(SharedI2c::new(board_io.i2c_bus))) {
-        defmt::panic!("spawn body_touch_task failed: {}", defmt::Debug2Format(&e));
-    }
-    // Three more shared-bus handles onto the same I²C0. The
-    // `I2cDevice` wrapper serialises concurrent access so each task
-    // can own a handle without contention bookkeeping.
-    if let Err(e) = spawner.spawn(imu_task(SharedI2c::new(board_io.i2c_bus))) {
-        defmt::panic!("spawn imu_task failed: {}", defmt::Debug2Format(&e));
-    }
-    if let Err(e) = spawner.spawn(ambient_task(SharedI2c::new(board_io.i2c_bus))) {
-        defmt::panic!("spawn ambient_task failed: {}", defmt::Debug2Format(&e));
-    }
-    if let Err(e) = spawner.spawn(button_task(SharedI2c::new(board_io.i2c_bus))) {
-        defmt::panic!("spawn button_task failed: {}", defmt::Debug2Format(&e));
+    // One sensor-hub task replaces the seven per-device I²C0 polling
+    // tasks (touch, body touch, IMU, ambient, button, LED ring, power).
+    // It borrows the shared bus handle and constructs a per-device
+    // `SharedI2c` inside its own loop; rare bus users (chime, camera
+    // SCCB, SNTP RTC writes, desktop time) keep their handles.
+    if let Err(e) = spawner.spawn(sensor_hub_task(board_io.i2c_bus)) {
+        defmt::panic!("spawn sensor_hub_task failed: {}", defmt::Debug2Format(&e));
     }
     if let Err(e) = spawner.spawn(ir_task(peripherals.RMT, peripherals.GPIO21)) {
         defmt::panic!("spawn ir_task failed: {}", defmt::Debug2Format(&e));
-    }
-    if let Err(e) = spawner.spawn(led_task(SharedI2c::new(board_io.i2c_bus))) {
-        defmt::panic!("spawn led_task failed: {}", defmt::Debug2Format(&e));
-    }
-    if let Err(e) = spawner.spawn(power_task(SharedI2c::new(board_io.i2c_bus))) {
-        defmt::panic!("spawn power_task failed: {}", defmt::Debug2Format(&e));
     }
     if let Err(e) = spawner.spawn(watchdog_task()) {
         defmt::panic!("spawn watchdog_task failed: {}", defmt::Debug2Format(&e));
@@ -2178,7 +2113,10 @@ async fn main(spawner: Spawner) -> ! {
                     );
                 }
                 if let Err(e) = spawner.spawn(camera_task(camera_periph)) {
-                    defmt::panic!("spawn(camera_task) on core1 failed: {}", defmt::Debug2Format(&e));
+                    defmt::panic!(
+                        "spawn(camera_task) on core1 failed: {}",
+                        defmt::Debug2Format(&e)
+                    );
                 }
             })
         },

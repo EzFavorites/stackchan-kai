@@ -168,11 +168,14 @@ const SOFTRESET_SETTLE_US: u32 = 5_000;
 const BLOB_CHUNK_SETTLE_US: u32 = 5_000;
 /// Post-blob-upload init-complete poll delay, in milliseconds.
 const INIT_POLL_DELAY_MS: u32 = 20;
+/// [`INIT_POLL_DELAY_MS`] in microseconds, the unit
+/// [`InitProgress::WaitMicros`] uses.
+const INIT_POLL_DELAY_US: u32 = INIT_POLL_DELAY_MS * 1_000;
 /// Maximum attempts at polling [`REG_INTERNAL_STATUS`] before giving
 /// up. At [`INIT_POLL_DELAY_MS`] per attempt = ~300 ms total budget;
 /// Bosch reference allows ~150 ms. Generous to accommodate slow
 /// I²C buses.
-const INIT_POLL_MAX_ATTEMPTS: u32 = 15;
+const INIT_POLL_MAX_ATTEMPTS: u8 = 15;
 
 /// Driver error type.
 #[derive(Debug)]
@@ -199,6 +202,62 @@ impl<E> From<E> for Error<E> {
         Self::I2c(e)
     }
 }
+
+/// One unit of progress returned by [`InitMachine::step`].
+///
+/// The init sequence is resumable so a shared-bus scheduler (the
+/// firmware's `sensor_hub`) can advance it one register transaction at
+/// a time between other devices' polls instead of blocking the bus for
+/// the whole ~1 s config-blob upload at boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InitProgress {
+    /// The next [`InitMachine::step`] may run immediately.
+    Continue,
+    /// Wait this many microseconds before the next step — the chip's
+    /// internal state machine needs the settling gap.
+    WaitMicros(u32),
+    /// Configuration is complete; the driver is ready for
+    /// [`Bmi270::read_measurement`].
+    Complete,
+}
+
+/// Cursor of the resumable init sequence (see [`Bmi270::init`] for the
+/// step order).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InitState {
+    /// Read `CHIP_ID` and reject non-BMI270 parts.
+    ChipId,
+    /// Write the soft-reset command.
+    SoftReset,
+    /// Disable advanced power save before the blob upload.
+    PwrConf,
+    /// `INIT_CTRL = 0x00` before the blob upload.
+    InitCtrl,
+    /// Upload config-blob chunk `index` (0-based, 128 bytes each).
+    Chunk(u16),
+    /// `INIT_CTRL = 0x01` to start internal initialisation.
+    InitCtrl1,
+    /// Read `INTERNAL_STATUS` with `attempts_left` retries remaining.
+    PollStatus {
+        /// Polls left including this one; exhausted → [`Error::InitTimeout`].
+        attempts_left: u8,
+    },
+    /// Write [`SENSOR_CONFIG`] entry `index`.
+    Configure(u8),
+    /// Sequence finished (terminal).
+    Done,
+}
+
+/// Sensor-configuration writes performed once the blob is accepted:
+/// ±4 g accel @ 100 Hz, ±1000 dps gyro @ 200 Hz, then enable
+/// accel + gyro + temp.
+const SENSOR_CONFIG: [(u8, u8); 5] = [
+    (REG_ACC_CONF, ACC_CONF_VALUE),
+    (REG_ACC_RANGE, ACC_RANGE_VALUE),
+    (REG_GYR_CONF, GYR_CONF_VALUE),
+    (REG_GYR_RANGE, GYR_RANGE_VALUE),
+    (REG_PWR_CTRL, PWR_CTRL_ENABLE),
+];
 
 /// One decoded accel + gyro sample in physical units.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -274,8 +333,8 @@ impl<B: I2c> Bmi270<B> {
 
     /// Full BMI270 initialisation sequence.
     ///
-    /// 1. Soft-reset (`CMD = 0xB6`), wait 1 ms.
-    /// 2. Disable advanced power save (`PWR_CONF = 0x00`), wait 1 ms.
+    /// 1. Soft-reset (`CMD = 0xB6`), wait 5 ms.
+    /// 2. Disable advanced power save (`PWR_CONF = 0x00`), wait 5 ms.
     /// 3. `INIT_CTRL = 0x00`; burst-upload the 8192-byte Bosch config
     ///    blob to register `INIT_DATA` in 128-byte chunks, updating
     ///    `INIT_ADDR_0` / `INIT_ADDR_1` between chunks so the chip's
@@ -285,6 +344,13 @@ impl<B: I2c> Bmi270<B> {
     /// 5. Configure ±4 g accel @ 100 Hz, ±1000 dps gyro @ 200 Hz.
     /// 6. `PWR_CTRL = 0x0E` (enable acc + gyr + temp).
     ///
+    /// This blocking convenience wrapper drives the same resumable
+    /// sequence as [`InitMachine`], sleeping the suggested settling
+    /// gaps on `delay`. Callers that share the bus with other devices
+    /// (the firmware's sensor hub) use [`InitMachine`] directly so the
+    /// ~1 s blob upload can be interleaved instead of monopolising
+    /// the bus.
+    ///
     /// # Errors
     ///
     /// - [`Error::BadChipId`] if the chip isn't a BMI270.
@@ -292,76 +358,119 @@ impl<B: I2c> Bmi270<B> {
     ///   within the poll budget.
     /// - [`Error::I2c`] on any bus failure.
     pub async fn init<D: DelayNs>(&mut self, delay: &mut D) -> Result<(), Error<B::Error>> {
-        let id = self.read_chip_id().await?;
-        if id != CHIP_ID {
-            return Err(Error::BadChipId(id));
-        }
-
-        self.write_register(REG_CMD, CMD_SOFTRESET).await?;
-        delay.delay_us(SOFTRESET_SETTLE_US).await;
-
-        self.write_register(REG_PWR_CONF, 0x00).await?;
-        delay.delay_us(SOFTRESET_SETTLE_US).await;
-
-        self.write_register(REG_INIT_CTRL, 0x00).await?;
-
-        // Upload the blob in fixed-size chunks. BLOB_CHUNK_BYTES is
-        // assumed to divide CONFIG_FILE.len() evenly (both are powers
-        // of two); the debug assertion guards against that invariant
-        // breaking silently if either const is tuned later.
-        debug_assert!(
-            config_blob::CONFIG_FILE
-                .len()
-                .is_multiple_of(BLOB_CHUNK_BYTES),
-            "BLOB_CHUNK_BYTES must divide CONFIG_FILE length",
-        );
-        let mut word_offset: u16 = 0;
-        // `BLOB_CHUNK_WORDS` fits in u16 (it's 64); `.expect`-free
-        // conversion documents the invariant without a panic path.
-        let chunk_words: u16 = {
-            #[allow(
-                clippy::cast_possible_truncation,
-                reason = "BLOB_CHUNK_WORDS is a small compile-time const (64)"
-            )]
-            let w = BLOB_CHUNK_WORDS as u16;
-            w
-        };
-        for chunk in config_blob::CONFIG_FILE.as_chunks::<BLOB_CHUNK_BYTES>().0 {
-            #[allow(
-                clippy::cast_possible_truncation,
-                reason = "masked by 0x0F before cast; value always fits in u8"
-            )]
-            let addr_lo = (word_offset & 0x0F) as u8;
-            #[allow(
-                clippy::cast_possible_truncation,
-                reason = "word_offset max is 4096 > 4 = 256, which fits in u8"
-            )]
-            let addr_hi = (word_offset >> 4) as u8;
-            self.write_register(REG_INIT_ADDR_0, addr_lo).await?;
-            self.write_register(REG_INIT_ADDR_1, addr_hi).await?;
-            self.burst_write(REG_INIT_DATA, chunk).await?;
-            delay.delay_us(BLOB_CHUNK_SETTLE_US).await;
-            // u16 cannot overflow: 8192 / 2 = 4096 words max.
-            word_offset = word_offset.saturating_add(chunk_words);
-        }
-
-        self.write_register(REG_INIT_CTRL, 0x01).await?;
-
-        // Poll for init-complete.
-        for _ in 0..INIT_POLL_MAX_ATTEMPTS {
-            delay.delay_ms(INIT_POLL_DELAY_MS).await;
-            let status = self.read_register(REG_INTERNAL_STATUS).await?;
-            if status & INTERNAL_STATUS_INIT_MASK == INTERNAL_STATUS_INIT_OK {
-                // Continue to sensor configuration.
-                self.write_register(REG_ACC_CONF, ACC_CONF_VALUE).await?;
-                self.write_register(REG_ACC_RANGE, ACC_RANGE_VALUE).await?;
-                self.write_register(REG_GYR_CONF, GYR_CONF_VALUE).await?;
-                self.write_register(REG_GYR_RANGE, GYR_RANGE_VALUE).await?;
-                self.write_register(REG_PWR_CTRL, PWR_CTRL_ENABLE).await?;
-                return Ok(());
+        let mut state = InitState::ChipId;
+        loop {
+            match self.init_step(&mut state).await? {
+                InitProgress::Continue => {}
+                InitProgress::WaitMicros(us) => delay.delay_us(us).await,
+                InitProgress::Complete => return Ok(()),
             }
         }
-        Err(Error::InitTimeout)
+    }
+
+    /// Advance the init sequence by one bus step (one register write /
+    /// read, or one chunk's `INIT_ADDR_0` + `INIT_ADDR_1` + `INIT_DATA`
+    /// burst).
+    ///
+    /// `state` is advanced before returning so callers can suspend
+    /// after any step and resume later. Errors leave `state` at the
+    /// failed step; the caller is expected to abandon the sequence and
+    /// retry from [`InitState::ChipId`] with a fresh soft-reset.
+    async fn init_step(&mut self, state: &mut InitState) -> Result<InitProgress, Error<B::Error>> {
+        match *state {
+            InitState::ChipId => {
+                let id = self.read_chip_id().await?;
+                if id != CHIP_ID {
+                    return Err(Error::BadChipId(id));
+                }
+                *state = InitState::SoftReset;
+                Ok(InitProgress::Continue)
+            }
+            InitState::SoftReset => {
+                self.write_register(REG_CMD, CMD_SOFTRESET).await?;
+                *state = InitState::PwrConf;
+                Ok(InitProgress::WaitMicros(SOFTRESET_SETTLE_US))
+            }
+            InitState::PwrConf => {
+                self.write_register(REG_PWR_CONF, 0x00).await?;
+                *state = InitState::InitCtrl;
+                Ok(InitProgress::WaitMicros(SOFTRESET_SETTLE_US))
+            }
+            InitState::InitCtrl => {
+                self.write_register(REG_INIT_CTRL, 0x00).await?;
+                *state = InitState::Chunk(0);
+                Ok(InitProgress::Continue)
+            }
+            InitState::Chunk(index) => {
+                // `BLOB_CHUNK_BYTES` divides `CONFIG_FILE.len()` evenly
+                // (both powers of two); the chunk array is exactly 64
+                // entries and `index` only advances while below that.
+                let chunks = config_blob::CONFIG_FILE.as_chunks::<BLOB_CHUNK_BYTES>().0;
+                let Some(chunk) = chunks.get(usize::from(index)) else {
+                    return Err(Error::InitTimeout);
+                };
+                // `BLOB_CHUNK_WORDS` is 64; `try_from` documents the
+                // no-truncation invariant without a cast lint allow.
+                let chunk_words = u16::try_from(BLOB_CHUNK_WORDS).unwrap_or(u16::MAX);
+                let word_offset = index * chunk_words;
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "masked to 4 bits before cast; value always fits in u8"
+                )]
+                let addr_lo = (word_offset & 0x0F) as u8;
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "word offset max is 63 * 64 = 4032, >> 4 = 252 fits in u8"
+                )]
+                let addr_hi = (word_offset >> 4) as u8;
+                self.write_register(REG_INIT_ADDR_0, addr_lo).await?;
+                self.write_register(REG_INIT_ADDR_1, addr_hi).await?;
+                self.burst_write(REG_INIT_DATA, chunk).await?;
+                let next_index = index + 1;
+                *state = if usize::from(next_index) < chunks.len() {
+                    InitState::Chunk(next_index)
+                } else {
+                    InitState::InitCtrl1
+                };
+                Ok(InitProgress::WaitMicros(BLOB_CHUNK_SETTLE_US))
+            }
+            InitState::InitCtrl1 => {
+                self.write_register(REG_INIT_CTRL, 0x01).await?;
+                *state = InitState::PollStatus {
+                    attempts_left: INIT_POLL_MAX_ATTEMPTS,
+                };
+                Ok(InitProgress::WaitMicros(INIT_POLL_DELAY_US))
+            }
+            InitState::PollStatus { attempts_left } => {
+                let status = self.read_register(REG_INTERNAL_STATUS).await?;
+                if status & INTERNAL_STATUS_INIT_MASK == INTERNAL_STATUS_INIT_OK {
+                    *state = InitState::Configure(0);
+                    Ok(InitProgress::Continue)
+                } else if attempts_left > 1 {
+                    *state = InitState::PollStatus {
+                        attempts_left: attempts_left - 1,
+                    };
+                    Ok(InitProgress::WaitMicros(INIT_POLL_DELAY_US))
+                } else {
+                    Err(Error::InitTimeout)
+                }
+            }
+            InitState::Configure(index) => {
+                let Some(&(reg, value)) = SENSOR_CONFIG.get(usize::from(index)) else {
+                    return Err(Error::InitTimeout);
+                };
+                self.write_register(reg, value).await?;
+                let next_index = index + 1;
+                if usize::from(next_index) < SENSOR_CONFIG.len() {
+                    *state = InitState::Configure(next_index);
+                    Ok(InitProgress::Continue)
+                } else {
+                    *state = InitState::Done;
+                    Ok(InitProgress::Complete)
+                }
+            }
+            InitState::Done => Ok(InitProgress::Complete),
+        }
     }
 
     /// Read the 12-byte accel + gyro data block and convert to
@@ -423,6 +532,58 @@ impl<B: I2c> Bmi270<B> {
         dst.copy_from_slice(data);
         self.bus.write(self.address, &buf[..=data.len()]).await?;
         Ok(())
+    }
+}
+
+/// Owned, resumable variant of [`Bmi270::init`].
+///
+/// A scheduler drives one [`InitMachine::step`] per slot and sleeps
+/// for [`InitProgress::WaitMicros`] when asked, so the ~1 s blob
+/// upload can be interleaved with other devices on a shared bus. The
+/// machine owns the driver until [`InitMachine::into_bmi270`] returns
+/// it after [`InitProgress::Complete`]; dropping it on error discards
+/// the partially-initialised chip state (the caller retries from a
+/// fresh soft-reset, as Bosch's reference recommends).
+pub struct InitMachine<B> {
+    /// Driver whose registers the step sequence writes.
+    imu: Bmi270<B>,
+    /// Cursor of the next transaction to perform.
+    state: InitState,
+}
+
+impl<B: I2c> InitMachine<B> {
+    /// Start the init sequence at its chip-id check.
+    #[must_use]
+    pub const fn new(imu: Bmi270<B>) -> Self {
+        Self {
+            imu,
+            state: InitState::ChipId,
+        }
+    }
+
+    /// I²C address of the device being initialised (for diagnostics).
+    #[must_use]
+    pub const fn address(&self) -> u8 {
+        self.imu.address()
+    }
+
+    /// Advance the sequence by one bus step.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::BadChipId`] if the chip isn't a BMI270.
+    /// - [`Error::InitTimeout`] if the `INTERNAL_STATUS` poll budget
+    ///   is exhausted.
+    /// - [`Error::I2c`] on any bus failure.
+    pub async fn step(&mut self) -> Result<InitProgress, Error<B::Error>> {
+        self.imu.init_step(&mut self.state).await
+    }
+
+    /// Recover the driver. Call only after [`Self::step`] returned
+    /// [`InitProgress::Complete`].
+    #[must_use]
+    pub fn into_bmi270(self) -> Bmi270<B> {
+        self.imu
     }
 }
 
@@ -915,6 +1076,99 @@ mod tests {
                 (ADDRESS_PRIMARY, REG_INTERNAL_STATUS, 1),
             ]
         );
+    }
+
+    #[test]
+    fn init_machine_matches_blocking_init_wire_trace_and_waits() {
+        // Same happy path through the one-shot driver and the resumable
+        // machine must put identical transactions on the wire.
+        let harness_blocking = Harness::new();
+        queue_init_happy_path(&harness_blocking);
+        let mut blocking = Bmi270::new(
+            MockI2c {
+                harness: &harness_blocking,
+            },
+            ADDRESS_PRIMARY,
+        );
+        let mut delay = NoopDelay;
+        block_on(blocking.init(&mut delay)).expect("blocking init");
+
+        let harness_machine = Harness::new();
+        queue_init_happy_path(&harness_machine);
+        let mut machine = InitMachine::new(Bmi270::new(
+            MockI2c {
+                harness: &harness_machine,
+            },
+            ADDRESS_PRIMARY,
+        ));
+        assert_eq!(machine.address(), ADDRESS_PRIMARY);
+        let mut waits = Vec::new();
+        let mut completed = false;
+        for _ in 0..400 {
+            match block_on(machine.step()).unwrap() {
+                InitProgress::Continue => {}
+                InitProgress::WaitMicros(us) => waits.push(us),
+                InitProgress::Complete => {
+                    completed = true;
+                    break;
+                }
+            }
+        }
+        assert!(completed, "init machine must complete within 400 steps");
+        assert_eq!(
+            harness_machine.events(),
+            harness_blocking.events(),
+            "resumable init must issue the same I²C transactions as blocking init",
+        );
+
+        // Waits: 5 ms after soft-reset, 5 ms after PWR_CONF, 5 ms after
+        // each of the 64 chunks, 20 ms before the first status poll.
+        assert_eq!(waits.len(), 2 + 64 + 1);
+        assert!(waits[..66].iter().all(|&us| us == SOFTRESET_SETTLE_US));
+        assert_eq!(waits[66], INIT_POLL_DELAY_US);
+
+        // Driver is handed back ready for measurements (queued read).
+        let mut imu = machine.into_bmi270();
+        assert_eq!(imu.address(), ADDRESS_PRIMARY);
+        harness_machine.queue_read(vec![0u8; DATA_LEN]);
+        block_on(imu.read_measurement()).expect("driver usable after init");
+    }
+
+    #[test]
+    fn init_machine_exhausts_poll_budget_after_max_attempts() {
+        let harness = Harness::new();
+        harness.queue_read(vec![CHIP_ID]);
+        for _ in 0..INIT_POLL_MAX_ATTEMPTS {
+            harness.queue_read(vec![0x00]);
+        }
+        let mut machine =
+            InitMachine::new(Bmi270::new(MockI2c { harness: &harness }, ADDRESS_PRIMARY));
+        let mut poll_waits = 0u32;
+        let mut outcome = None;
+        for _ in 0..400 {
+            match block_on(machine.step()) {
+                Ok(InitProgress::WaitMicros(INIT_POLL_DELAY_US)) => poll_waits += 1,
+                Ok(InitProgress::Continue | InitProgress::WaitMicros(_)) => {}
+                Ok(InitProgress::Complete) => panic!("init must time out, not complete"),
+                Err(e) => {
+                    outcome = Some(e);
+                    break;
+                }
+            }
+        }
+        match outcome {
+            Some(Error::InitTimeout) => {}
+            Some(other) => panic!("expected InitTimeout, got {other:?}"),
+            None => panic!("machine never returned an error"),
+        }
+        // One 20 ms wait precedes each of the MAX status reads.
+        assert_eq!(poll_waits, u32::from(INIT_POLL_MAX_ATTEMPTS));
+        let status_reads = harness
+            .reads()
+            .into_iter()
+            .filter(|&(_, reg, _)| reg == REG_INTERNAL_STATUS)
+            .count();
+        assert_eq!(status_reads, usize::from(INIT_POLL_MAX_ATTEMPTS));
     }
 
     #[test]
