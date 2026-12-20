@@ -29,6 +29,7 @@
 
 extern crate alloc;
 
+pub mod bands;
 pub mod bubble;
 pub mod clock;
 pub mod dance;
@@ -55,6 +56,7 @@ pub mod skill;
 pub mod skills;
 pub mod voice;
 
+pub use bands::{BAND_COUNT, BAND_ROWS, CANVAS_HEIGHT, CANVAS_WIDTH, DirtyBands};
 pub use bubble::BubbleState;
 pub use clock::{Clock, Instant};
 pub use decorator::{Decorator, DecoratorState};

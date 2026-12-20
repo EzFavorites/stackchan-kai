@@ -35,6 +35,7 @@ use board::{HeadDriverImpl, SharedI2c};
 use clock::HalClock;
 use core::cell::RefCell;
 use core::num::NonZeroU32;
+use core::sync::atomic::{AtomicU32, Ordering};
 use embassy_executor::Spawner;
 use embassy_time::{Delay, Duration, Timer};
 use embedded_graphics::{
@@ -52,6 +53,8 @@ use embedded_graphics::{
 // transaction there is synchronous, so the `RefCell` borrow cannot be
 // re-entered while held; SD I/O also lives on core 0 (boot / PUT
 // /settings only).
+// `SpiDevice` is the sync SPI contract mipidsi drives.
+use embedded_hal::spi::{ErrorType, Operation, SpiDevice};
 use embedded_hal_bus::spi::RefCellDevice;
 use esp_hal::{
     Blocking,
@@ -75,7 +78,8 @@ use mipidsi::{
     options::{ColorInversion, ColorOrder},
 };
 use stackchan_core::{
-    Attention, Clock, Director, Entity, Face, HeadDriver, LedFrame, Modifier, RemoteCommand, Skill,
+    Attention, BAND_COUNT, BAND_ROWS, Clock, Director, DirtyBands, Entity, Face, HeadDriver,
+    LedFrame, Modifier, RemoteCommand, Skill,
     modifiers::{
         AttentionFromTracking, BatteryOverlayFromPerception, Blink, Breath, BubbleExpiry,
         DancePlayer, DecoratorExpiry, DecoratorFromBodyTouch, DecoratorFromEmotion,
@@ -256,6 +260,66 @@ const FRAME_PERIOD_MS: u64 = 33;
 /// UART bus utilisation below 2% even with two servos per tick.
 const HEAD_PERIOD_MS: u64 = 20;
 
+/// SPI device wrapper that accumulates the wall time and count of blocking
+/// `SpiDevice::transaction` calls issued by the LCD interface.
+///
+/// The `render: perf` probe measures the whole `blit_banded` call; this
+/// wrapper splits that wall time into actual SPI bus transactions (wire
+/// time + driver overhead) versus pixel packing, window commands and
+/// inter-band yields. Counters are reset at the start of every
+/// `blit_banded` call and read at the end; only the render task on core 0
+/// drives this device, so relaxed atomics suffice. `u32` microseconds cover
+/// a single blit with room to spare (max ~71 minutes).
+struct TimedSpiDevice<D> {
+    /// Underlying shared-bus device.
+    inner: D,
+}
+
+/// Cumulative microseconds spent inside LCD SPI transactions since the last
+/// `blit_banded` reset.
+static LCD_SPI_US: AtomicU32 = AtomicU32::new(0);
+/// Number of LCD SPI transactions since the last `blit_banded` reset.
+static LCD_SPI_TXN: AtomicU32 = AtomicU32::new(0);
+
+impl<D> TimedSpiDevice<D> {
+    /// Wrap `inner` with transaction timing.
+    const fn new(inner: D) -> Self {
+        Self { inner }
+    }
+}
+
+impl<D: ErrorType> ErrorType for TimedSpiDevice<D> {
+    type Error = D::Error;
+}
+
+impl<D: SpiDevice<u8>> SpiDevice<u8> for TimedSpiDevice<D> {
+    fn transaction(&mut self, operations: &mut [Operation<'_, u8>]) -> Result<(), Self::Error> {
+        let t0 = embassy_time::Instant::now();
+        let result = self.inner.transaction(operations);
+        let elapsed = u32::try_from(t0.elapsed().as_micros()).unwrap_or(u32::MAX);
+        let prev = LCD_SPI_US.load(Ordering::Relaxed);
+        LCD_SPI_US.store(prev.saturating_add(elapsed), Ordering::Relaxed);
+        LCD_SPI_TXN.fetch_add(1, Ordering::Relaxed);
+        result
+    }
+}
+
+/// Reset the per-blit LCD SPI counters.
+fn lcd_spi_stats_reset() {
+    LCD_SPI_US.store(0, Ordering::Relaxed);
+    LCD_SPI_TXN.store(0, Ordering::Relaxed);
+}
+
+/// Microseconds spent inside LCD SPI transactions since the last reset.
+fn lcd_spi_us() -> u32 {
+    LCD_SPI_US.load(Ordering::Relaxed)
+}
+
+/// Number of LCD SPI transactions since the last reset.
+fn lcd_spi_txn() -> u32 {
+    LCD_SPI_TXN.load(Ordering::Relaxed)
+}
+
 /// Concrete type of the assembled LCD display. Spelled out once here so the
 /// render task (which the `#[embassy_executor::task]` macro requires to be
 /// non-generic) can name it cleanly. The `'static` lifetimes flow from
@@ -263,24 +327,12 @@ const HEAD_PERIOD_MS: u64 = 20;
 type LcdDisplay = mipidsi::Display<
     SpiInterface<
         'static,
-        RefCellDevice<'static, Spi<'static, Blocking>, Output<'static>, Delay>,
+        TimedSpiDevice<RefCellDevice<'static, Spi<'static, Blocking>, Output<'static>, Delay>>,
         Flex<'static>,
     >,
     ILI9342CRgb565,
     NoResetPin,
 >;
-
-/// Rows per cooperative LCD blit band.
-///
-/// A full 320×240 RGB565 frame is 153 600 bytes and the blocking SPI2
-/// transfer takes ~51 ms — longer than the 33 ms render period and
-/// enough to starve every 10–20 ms I²C / head / audio poll sharing the
-/// executor whenever the face changes. Splitting the blit into
-/// horizontal bands (mipidsi emits a GRAM window + bulk write per
-/// rectangle) and yielding between bands caps uninterrupted blocking
-/// at one band (~20 rows ≈ 12.8 KB ≈ 4 ms) while the LCD ends up with
-/// the same complete frame.
-const BLIT_BAND_ROWS: u32 = 20;
 
 /// Pixel source for [`blit_banded`]. Avatar frames already live as
 /// `Rgb565` in the framebuffer; camera frames are big-endian RGB565
@@ -288,79 +340,111 @@ const BLIT_BAND_ROWS: u32 = 20;
 #[derive(Clone, Copy)]
 enum BlitSource<'a> {
     /// Avatar framebuffer slice (row-major `FB_WIDTH × FB_HEIGHT`) plus
-    /// the half-open `(min_x, min_y, max_x, max_y)` region to push.
-    /// `None` = whole frame.
+    /// the per-band dirty spans to push.
     Avatar {
         /// Row-major avatar pixels (`FB_WIDTH × FB_HEIGHT`).
         pixels: &'a [Rgb565],
-        /// Half-open `(min_x, min_y, max_x, max_y)` region to push;
-        /// `None` = whole frame.
-        region: Option<(u32, u32, u32, u32)>,
+        /// Per-band dirty spans to push; `None` = whole frame.
+        bands: Option<DirtyBands>,
     },
     /// Camera frame bytes (row-major `FB_WIDTH × FB_HEIGHT × 2`).
     Camera(&'a [u8]),
 }
 
-/// Union of two half-open `(min_x, min_y, max_x, max_y)` rectangles.
-fn union_rect(
-    a: Option<(u32, u32, u32, u32)>,
-    b: Option<(u32, u32, u32, u32)>,
-) -> Option<(u32, u32, u32, u32)> {
-    match (a, b) {
-        (Some((ax0, ay0, ax1, ay1)), Some((bx0, by0, bx1, by1))) => {
-            Some((ax0.min(bx0), ay0.min(by0), ax1.max(bx1), ay1.max(by1)))
-        }
-        (Some(r), None) | (None, Some(r)) => Some(r),
-        (None, None) => None,
-    }
+/// Per-blit work accounting returned by [`blit_banded`].
+///
+/// The caller's wall-clock total splits into `active_us` (inside
+/// `fill_contiguous`: pixel conversion/packing, mipidsi window commands,
+/// and SPI data transfers) and `yield_us` (cooperative `Timer::after(1ms)`
+/// waits between bands). `spi_us` is the subset of `active_us` spent
+/// blocked inside `SpiDevice::transaction`.
+#[derive(Clone, Copy, Default)]
+struct BlitStats {
+    /// Number of band rectangles actually pushed.
+    bands: u32,
+    /// RGB565 bytes pushed to the panel.
+    bytes: u64,
+    /// Time inside `fill_contiguous` summed over all bands.
+    active_us: u64,
+    /// Wall time spent sleeping between bands.
+    yield_us: u64,
+    /// Time inside LCD SPI transactions (subset of `active_us`).
+    spi_us: u64,
+    /// Number of LCD SPI transactions issued.
+    spi_txn: u32,
 }
 
-/// Blit a frame — or only the avatar's dirty region — to the LCD in
-/// [`BLIT_BAND_ROWS`]-row bands, yielding cooperatively between bands
-/// so I²C / head / audio tasks on the same executor keep running.
-/// Returns `true` when every band transferred successfully.
-async fn blit_banded(display: &mut LcdDisplay, source: BlitSource<'_>) -> bool {
+/// Result of one [`blit_banded`] call.
+struct BlitOutcome {
+    /// `true` when every pushed band transferred successfully.
+    ok: bool,
+    /// Timing and volume accounting for the probe.
+    stats: BlitStats,
+}
+
+/// Blit a frame — or only its dirty bands — to the LCD in [`BAND_ROWS`]-row
+/// bands, yielding cooperatively between pushed bands so I²C / head /
+/// audio tasks on the same executor keep running.
+async fn blit_banded(display: &mut LcdDisplay, source: BlitSource<'_>) -> BlitOutcome {
+    lcd_spi_stats_reset();
+    let mut stats = BlitStats::default();
     let row_pixels = FB_WIDTH as usize;
-    let (x0, y0, x1, y1) = match source {
-        BlitSource::Avatar {
-            region: Some((x0, y0, x1, y1)),
-            ..
-        } => (
-            x0.min(FB_WIDTH),
-            y0.min(FB_HEIGHT),
-            x1.min(FB_WIDTH),
-            y1.min(FB_HEIGHT),
-        ),
-        _ => (0, 0, FB_WIDTH, FB_HEIGHT),
-    };
-    if x0 >= x1 || y0 >= y1 {
-        return true;
-    }
-    let width = x1 - x0;
-    let x0_usize = x0 as usize;
-    let width_usize = width as usize;
-    let mut y = y0;
-    while y < y1 {
-        let rows = BLIT_BAND_ROWS.min(y1 - y);
-        let band = Rectangle::new(
+    for band in 0..BAND_COUNT {
+        let Ok(band_index) = u32::try_from(band) else {
+            continue;
+        };
+        let y0 = band_index.saturating_mul(BAND_ROWS);
+        let rows = BAND_ROWS.min(FB_HEIGHT.saturating_sub(y0));
+        if rows == 0 {
+            continue;
+        }
+        let (x0, x1) = match source {
+            BlitSource::Avatar {
+                bands: Some(bands), ..
+            } => match bands.band(band) {
+                Some(span) => span,
+                None => continue,
+            },
+            _ => (0, FB_WIDTH),
+        };
+        let x0 = x0.min(FB_WIDTH);
+        let x1 = x1.min(FB_WIDTH);
+        if x0 >= x1 {
+            continue;
+        }
+        if stats.bands > 0 {
+            // Give timer-driven tasks (10 ms IMU, 20 ms head, 16 ms
+            // touch) a real scheduling point. `yield_now` re-queues this
+            // task immediately and often runs it again before a timer
+            // whose IRQ fired during the blocking band; sleeping 1 ms
+            // keeps core-0 poll cadence within the watchdog budget.
+            let yield_t0 = embassy_time::Instant::now();
+            Timer::after(Duration::from_millis(1)).await;
+            stats.yield_us += yield_t0.elapsed().as_micros();
+        }
+        let width = x1 - x0;
+        let rect = Rectangle::new(
             EgPoint::new(
                 i32::try_from(x0).unwrap_or(0),
-                i32::try_from(y).unwrap_or(0),
+                i32::try_from(y0).unwrap_or(0),
             ),
             Size::new(width, rows),
         );
-        let res = match source {
+        let active_t0 = embassy_time::Instant::now();
+        let transfer = match source {
             BlitSource::Avatar { pixels, .. } => {
-                let band_y0 = y as usize;
+                let x0_usize = x0 as usize;
+                let width_usize = width as usize;
+                let band_y0 = y0 as usize;
                 let band_y1 = band_y0 + rows as usize;
                 let pixels_in_band = (band_y0..band_y1).flat_map(move |row| {
                     let start = row * row_pixels + x0_usize;
                     pixels[start..start + width_usize].iter().copied()
                 });
-                display.fill_contiguous(&band, pixels_in_band)
+                display.fill_contiguous(&rect, pixels_in_band)
             }
             BlitSource::Camera(bytes) => {
-                let start = (y as usize) * row_pixels;
+                let start = (y0 as usize) * row_pixels;
                 let count = (rows as usize) * row_pixels;
                 let band_bytes = &bytes[start * 2..(start + count) * 2];
                 let pixels = band_bytes.chunks_exact(2).map(|chunk| {
@@ -368,28 +452,26 @@ async fn blit_banded(display: &mut LcdDisplay, source: BlitSource<'_>) -> bool {
                         (u16::from(chunk[0]) << 8) | u16::from(chunk[1]),
                     ))
                 });
-                display.fill_contiguous(&band, pixels)
+                display.fill_contiguous(&rect, pixels)
             }
         };
-        if let Err(e) = res {
+        stats.active_us += active_t0.elapsed().as_micros();
+        if let Err(e) = transfer {
             defmt::error!(
                 "render: blit failed at y={=u32}: {}",
-                y,
+                y0,
                 defmt::Debug2Format(&e)
             );
-            return false;
+            stats.spi_us = u64::from(lcd_spi_us());
+            stats.spi_txn = lcd_spi_txn();
+            return BlitOutcome { ok: false, stats };
         }
-        y += rows;
-        if y < y1 {
-            // Give timer-driven tasks (10 ms IMU, 20 ms head, 16 ms
-            // touch) a real scheduling point. `yield_now` re-queues this
-            // task immediately and often runs it again before a timer
-            // whose IRQ fired during the blocking band; sleeping 1 ms
-            // keeps core-0 poll cadence within the watchdog budget.
-            Timer::after(Duration::from_millis(1)).await;
-        }
+        stats.bands += 1;
+        stats.bytes += u64::from(width) * u64::from(rows) * 2;
     }
-    true
+    stats.spi_us = u64::from(lcd_spi_us());
+    stats.spi_txn = lcd_spi_txn();
+    BlitOutcome { ok: true, stats }
 }
 
 /// 30 FPS render task. Double-buffered via a PSRAM-backed [`Framebuffer`]:
@@ -531,7 +613,7 @@ async fn render_task(
     // successfully pushed to the LCD. Unioned with the current frame's
     // dirty box so a partial blit covers both the new pixels and the
     // cleared remains of the previous frame.
-    let mut last_dirty: Option<(u32, u32, u32, u32)> = None;
+    let mut last_dirty: DirtyBands = DirtyBands::EMPTY;
     // Last instant TX was observed playing. Drives the post-playback
     // tail of the audio_rms gate so the mic doesn't pick up the
     // speaker's residual response immediately after a chirp ends.
@@ -543,6 +625,12 @@ async fn render_task(
     let mut perf_frames: u32 = 0;
     let mut perf_blits: u32 = 0;
     let mut perf_blit_us: u64 = 0;
+    let mut perf_blit_active_us: u64 = 0;
+    let mut perf_blit_spi_us: u64 = 0;
+    let mut perf_blit_yield_us: u64 = 0;
+    let mut perf_blit_bands: u64 = 0;
+    let mut perf_blit_bytes: u64 = 0;
+    let mut perf_blit_txn: u64 = 0;
     let mut perf_draw_us: u64 = 0;
     let mut perf_t0 = embassy_time::Instant::now();
 
@@ -972,7 +1060,7 @@ async fn render_task(
                 let _ = blit_banded(&mut display, BlitSource::Camera(frame)).await;
             }
             last_rendered = None;
-            last_dirty = None;
+            last_dirty = DirtyBands::EMPTY;
         } else {
             // Avatar mode: redraw whenever the face changed OR the BLE
             // pairing passkey transitioned (visible/hidden/different).
@@ -1012,24 +1100,30 @@ async fn render_task(
                 // LCD must repaint them too). Full-frame on the first
                 // avatar frame after boot / camera mode, or whenever the
                 // palette background changed (whole canvas repainted).
-                let current_dirty = fb.dirty_bounds();
-                let region = if last_rendered.is_none() || fb.last_clear_was_full() {
+                let current_dirty = fb.dirty_bands();
+                let bands = if last_rendered.is_none() || fb.last_clear_was_full() {
                     None
                 } else {
-                    union_rect(last_dirty, current_dirty)
+                    Some(last_dirty.union(current_dirty))
                 };
                 let pb0 = embassy_time::Instant::now();
-                let blit_ok = blit_banded(
+                let outcome = blit_banded(
                     &mut display,
                     BlitSource::Avatar {
                         pixels: fb.as_slice(),
-                        region,
+                        bands,
                     },
                 )
                 .await;
                 perf_blit_us += pb0.elapsed().as_micros();
                 perf_blits += 1;
-                if blit_ok {
+                perf_blit_active_us += outcome.stats.active_us;
+                perf_blit_spi_us += outcome.stats.spi_us;
+                perf_blit_yield_us += outcome.stats.yield_us;
+                perf_blit_bands += u64::from(outcome.stats.bands);
+                perf_blit_bytes += outcome.stats.bytes;
+                perf_blit_txn += u64::from(outcome.stats.spi_txn);
+                if outcome.ok {
                     last_rendered = Some(entity.face);
                     last_passkey = current_passkey;
                     last_toast = current_toast;
@@ -1038,7 +1132,7 @@ async fn render_task(
                     // Unknown on-LCD state after a partial transfer:
                     // force a full redraw + full blit on the next tick.
                     last_rendered = None;
-                    last_dirty = None;
+                    last_dirty = DirtyBands::EMPTY;
                 }
             }
         }
@@ -1046,27 +1140,44 @@ async fn render_task(
         perf_frames += 1;
         if perf_frames >= 30 {
             let elapsed_ms = perf_t0.elapsed().as_millis();
-            let blit_avg = if perf_blits == 0 {
-                0
-            } else {
-                perf_blit_us / u64::from(perf_blits)
+            let per_blit = |total: u64| -> u64 {
+                if perf_blits == 0 {
+                    0
+                } else {
+                    total / u64::from(perf_blits)
+                }
             };
-            let draw_avg = if perf_blits == 0 {
-                0
-            } else {
-                perf_draw_us / u64::from(perf_blits)
-            };
+            let blit_avg = per_blit(perf_blit_us);
+            let draw_avg = per_blit(perf_draw_us);
+            let active_avg = per_blit(perf_blit_active_us);
+            let spi_avg = per_blit(perf_blit_spi_us);
+            let yield_avg = per_blit(perf_blit_yield_us);
+            let bands_avg = per_blit(perf_blit_bands);
+            let bytes_avg = per_blit(perf_blit_bytes);
+            let txn_avg = per_blit(perf_blit_txn);
             defmt::info!(
-                "render: perf frames={=u32} loop_ms_avg={=u64} blit_n={=u32} blit_us_avg={=u64} draw_us_avg={=u64}",
+                "render: perf frames={=u32} loop_ms_avg={=u64} blit_n={=u32} blit_us_avg={=u64} draw_us_avg={=u64} blit_active_us_avg={=u64} blit_spi_us_avg={=u64} blit_yield_us_avg={=u64} blit_bands_avg={=u64} blit_bytes_avg={=u64} blit_txn_avg={=u64}",
                 perf_frames,
                 elapsed_ms / u64::from(perf_frames),
                 perf_blits,
                 blit_avg,
                 draw_avg,
+                active_avg,
+                spi_avg,
+                yield_avg,
+                bands_avg,
+                bytes_avg,
+                txn_avg,
             );
             perf_frames = 0;
             perf_blits = 0;
             perf_blit_us = 0;
+            perf_blit_active_us = 0;
+            perf_blit_spi_us = 0;
+            perf_blit_yield_us = 0;
+            perf_blit_bands = 0;
+            perf_blit_bytes = 0;
+            perf_blit_txn = 0;
             perf_draw_us = 0;
             perf_t0 = embassy_time::Instant::now();
         }
@@ -1478,7 +1589,7 @@ async fn main(spawner: Spawner) -> ! {
     let spi_bus = SPI2_BUS.init(RefCell::new(spi_bus));
 
     let spi_device = match RefCellDevice::new(spi_bus, cs, Delay) {
-        Ok(dev) => dev,
+        Ok(dev) => TimedSpiDevice::new(dev),
         Err(e) => defmt::panic!("RefCellDevice init failed: {}", defmt::Debug2Format(&e)),
     };
 
