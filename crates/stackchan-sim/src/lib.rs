@@ -929,3 +929,145 @@ mod integration_tests {
         assert_eq!(scenario.tick_ms(), 33);
     }
 }
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "golden tests render on an Infallible DrawTarget; unwrap cannot fire"
+)]
+mod diff_golden_tests {
+    use super::*;
+    use stackchan_core::{Face, Palette};
+
+    /// Golden contract: draw(f0) then draw(f1) must be pixel-identical to
+    /// draw(f0) then draw_diff(f0, f1), on the same white-started canvas.
+    /// Any divergence means a diff-path erase/redraw bug.
+    fn assert_diff_matches_full(f0: Face, f1: Face) {
+        let (w, h) = (320u32, 240u32);
+        let mut full = Framebuffer::new(w, h);
+        use embedded_graphics::Drawable as _;
+        f0.draw(&mut full).unwrap();
+        f1.draw(&mut full).unwrap();
+
+        let mut diffed = Framebuffer::new(w, h);
+        f0.draw(&mut diffed).unwrap();
+        f1.draw_diff(&f0, &mut diffed).unwrap();
+
+        assert_eq!(
+            full.as_slice(),
+            diffed.as_slice(),
+            "diff redraw diverged from full redraw"
+        );
+    }
+
+    #[test]
+    fn lip_sync_frames_match_full_draw() {
+        let f0 = Face::default();
+        for &open in &[0.05_f32, 0.2, 0.5, 0.8, 1.0, 0.0] {
+            let mut f1 = f0;
+            f1.mouth.mouth_open = open;
+            assert_diff_matches_full(f0, f1);
+        }
+    }
+
+    #[test]
+    fn mouth_curve_sweep_matches_full_draw() {
+        let f0 = Face::default();
+        for &curve in &[-100_i8, -50, -1, 1, 50, 100] {
+            for &open in &[0.0_f32, 0.4] {
+                let mut f1 = f0;
+                f1.style.mouth_curve = curve;
+                f1.mouth.mouth_open = open;
+                assert_diff_matches_full(f0, f1);
+            }
+        }
+    }
+
+    #[test]
+    fn blink_weights_match_full_draw() {
+        let f0 = Face::default();
+        for &w in &[0_u8, 25, 50, 75, 100] {
+            let mut f1 = f0;
+            f1.left_eye.weight = w;
+            f1.right_eye.weight = w;
+            assert_diff_matches_full(f0, f1);
+        }
+        // Closed phase with non-zero weight (draw path takes the Closed arm).
+        let mut closed = f0;
+        closed.left_eye.phase = stackchan_core::EyePhase::Closed;
+        closed.right_eye.phase = stackchan_core::EyePhase::Closed;
+        assert_diff_matches_full(f0, closed);
+    }
+
+    #[test]
+    fn eye_curve_and_scale_and_blush_match_full_draw() {
+        let f0 = Face::default();
+        for &curve in &[-100_i8, -30, 30, 100] {
+            let mut f1 = f0;
+            f1.style.eye_curve = curve;
+            assert_diff_matches_full(f0, f1);
+        }
+        let mut scaled = f0;
+        scaled.style.eye_scale = 200;
+        assert_diff_matches_full(f0, scaled);
+
+        for &blush in &[1_u8, 128, 255] {
+            let mut f1 = f0;
+            f1.style.cheek_blush = blush;
+            assert_diff_matches_full(f0, f1);
+        }
+        // Blush disappearing (0) after having been drawn.
+        let mut b0 = f0;
+        b0.style.cheek_blush = 200;
+        let mut b1 = b0;
+        b1.style.cheek_blush = 0;
+        assert_diff_matches_full(b0, b1);
+    }
+
+    #[test]
+    fn combined_mouth_and_eye_change_matches_full_draw() {
+        let f0 = Face::default();
+        let mut f1 = f0;
+        f1.mouth.mouth_open = 0.9;
+        f1.left_eye.weight = 40;
+        f1.right_eye.weight = 40;
+        assert_diff_matches_full(f0, f1);
+    }
+
+    #[test]
+    fn bail_cases_fall_back_to_full_draw() {
+        let f0 = Face::default();
+        // diff returns None → draw_diff internally falls back to a full
+        // draw; pixels must still match.
+        let mut pal = f0;
+        pal.palette = Palette::Dark;
+        assert!(pal.diff(&f0).is_none());
+        assert_diff_matches_full(f0, pal);
+
+        let mut bubble = f0;
+        bubble.bubble = Some(stackchan_core::BubbleState {
+            text: "hi",
+            expires_at: stackchan_core::Instant::from_millis(1_000),
+        });
+        assert!(bubble.diff(&f0).is_none());
+        assert_diff_matches_full(f0, bubble);
+
+        let mut deco = f0;
+        deco.decorator = None; // unchanged decorator → normal diff path
+        assert!(deco.diff(&f0).is_none(), "no visual change must bail");
+    }
+
+    #[test]
+    fn diff_classification_is_complete() {
+        let f0 = Face::default();
+        let mut f1 = f0;
+        f1.mouth.mouth_open = 0.5;
+        let d = f1.diff(&f0).expect("mouth change must classify");
+        assert!(d.mouth && !d.base);
+
+        let mut f2 = f0;
+        f2.left_eye.weight = 0;
+        let d = f2.diff(&f0).expect("eye change must classify");
+        assert!(d.base && !d.mouth);
+    }
+}

@@ -1099,17 +1099,41 @@ async fn render_task(
             let passkey_changed = current_passkey != last_passkey;
             let toast_changed = current_toast != last_toast;
             if face_changed || passkey_changed || toast_changed {
-                // Draw is Infallible on `Framebuffer`; the `let _ =`
-                // discards the `Result<(), Infallible>` without
-                // triggering unwrap lints.
-                let pd0 = embassy_time::Instant::now();
-                let _ = entity.face.draw(&mut fb);
-                perf_draw_us += pd0.elapsed().as_micros();
-                if let Some(passkey) = current_passkey {
-                    draw_passkey_overlay(&mut fb, passkey);
-                }
-                if let Some(t) = current_toast.as_ref() {
-                    draw_toast_overlay(&mut fb, t);
+                // Element-level diff redraw fast path: when only the
+                // mouth or the eye groups changed against the last
+                // rendered face (lip-sync, blinks), repaint just those
+                // regions instead of clearing + redrawing the whole
+                // face. Overlays (passkey/toast) draw outside the diff
+                // groups' bounds, so the fast path only runs when none
+                // is active. Falls back to the full path whenever
+                // `diff` says no (palette/geometry/overlay changed).
+                let used_diff = if face_changed
+                    && current_passkey.is_none()
+                    && current_toast.is_none()
+                    && let Some(prev) = last_rendered.as_ref()
+                    && entity.face.diff(prev).is_some()
+                {
+                    let _stale = fb.consume_dirty();
+                    let pd0 = embassy_time::Instant::now();
+                    let _ = entity.face.draw_diff(prev, &mut fb);
+                    perf_draw_us += pd0.elapsed().as_micros();
+                    true
+                } else {
+                    false
+                };
+                if !used_diff {
+                    // Draw is Infallible on `Framebuffer`; the `let _ =`
+                    // discards the `Result<(), Infallible>` without
+                    // triggering unwrap lints.
+                    let pd0 = embassy_time::Instant::now();
+                    let _ = entity.face.draw(&mut fb);
+                    perf_draw_us += pd0.elapsed().as_micros();
+                    if let Some(passkey) = current_passkey {
+                        draw_passkey_overlay(&mut fb, passkey);
+                    }
+                    if let Some(t) = current_toast.as_ref() {
+                        draw_toast_overlay(&mut fb, t);
+                    }
                 }
                 // Only push what can differ on the LCD: this frame's
                 // dirty box united with last frame's (whose pixels were
@@ -1117,8 +1141,13 @@ async fn render_task(
                 // LCD must repaint them too). Full-frame on the first
                 // avatar frame after boot / camera mode, or whenever the
                 // palette background changed (whole canvas repainted).
+                // The diff path already consumed the stale spans — its
+                // fresh marks cover exactly the erased+redrawn regions,
+                // and the LCD matches fb everywhere else, so no union.
                 let current_dirty = fb.dirty_bands();
-                let bands = if last_rendered.is_none() || fb.last_clear_was_full() {
+                let bands = if used_diff {
+                    Some(current_dirty)
+                } else if last_rendered.is_none() || fb.last_clear_was_full() {
                     None
                 } else {
                     Some(last_dirty.union(current_dirty))

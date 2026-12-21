@@ -107,6 +107,18 @@ impl Framebuffer {
         self.last_clear_full
     }
 
+    /// Return the current dirty spans and reset the tracker without
+    /// repainting any pixels.
+    ///
+    /// Used by the element-level diff-redraw path (`Face::draw_diff`),
+    /// which never calls `clear` — so it must not inherit the previous
+    /// frame's spans, or the blit would push unchanged regions with
+    /// identical pixels. The diff path repaints only the regions it
+    /// erases and redraws, and those fills mark themselves.
+    pub const fn consume_dirty(&mut self) -> DirtyBands {
+        core::mem::replace(&mut self.dirty, DirtyBands::EMPTY)
+    }
+
     /// Expand the dirty band span to include `(x, y)` (caller-clipped).
     fn mark_pixel(&mut self, x: u32, y: u32) {
         self.dirty.mark_rect(x, y, 1, 1);

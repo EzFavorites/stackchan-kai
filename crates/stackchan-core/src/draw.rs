@@ -1217,6 +1217,370 @@ const fn segment_count(bucket: BatteryBucket) -> u8 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Element-level diff redraw
+//
+// `Face::draw` repaints every element each call. During lip-sync that is
+// wasteful: only the mouth moves frame to frame, yet the eyes, cheeks, and
+// the full-face background clear all re-execute. `Face::diff` + `Face::draw_diff`
+// repaint only the element groups that actually changed, which cuts the
+// animated-frame draw cost from milliseconds to the sub-millisecond range.
+//
+// Correctness contract (verified by golden pixel tests in `stackchan-sim`):
+// after `draw(prev)` followed by `draw_diff(prev, self)`, the target's
+// pixels are identical to `draw(prev)` followed by `draw(self)`.
+// ---------------------------------------------------------------------------
+
+/// Padding added to element bounding rectangles. Conservative by design:
+/// too large costs a few extra background pixels, too small corrupts the
+/// frame (erased pixels never repainted). Covers e-g line caps (stroke/2
+/// beyond endpoints) and rounding slop.
+const DIFF_BOUNDS_PAD: i32 = 3;
+
+/// Which visible element groups changed between two [`Face`] values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FaceDiff {
+    /// Eyes and cheeks (the base face). Driven by `left_eye` / `right_eye`
+    /// and the rendering-relevant `Style` fields (`eye_curve`, `eye_scale`,
+    /// `cheek_blush`). Non-visual style fields (`blink_rate_scale`,
+    /// `breath_depth_scale`) do not participate.
+    pub base: bool,
+    /// Mouth. Driven by `mouth` and `style.mouth_curve`.
+    pub mouth: bool,
+}
+
+/// A padded bounding rectangle helper: half-open `(x0..x1) × (y0..y1)` to
+/// e-g `Rectangle`. `x1`/`y1` are exclusive so callers pass `max + pad`.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "face geometry and pads are small positive coordinates; \
+              the difference fits u32 comfortably"
+)]
+fn rect_from_bounds(x0: i32, y0: i32, x1: i32, y1: i32) -> Rectangle {
+    Rectangle::new(
+        EgPoint::new(x0, y0),
+        Size::new((x1 - x0).max(0) as u32, (y1 - y0).max(0) as u32),
+    )
+}
+
+/// Union of two rectangles (the minimal rectangle covering both).
+#[allow(
+    clippy::cast_possible_wrap,
+    reason = "rectangle sizes are canvas-sized (320x240); u32 to i32 is lossless here"
+)]
+#[allow(clippy::similar_names)] // x/y-coordinate pairs are the intended spelling.
+fn rect_union(a: Rectangle, b: Rectangle) -> Rectangle {
+    let x0 = a.top_left.x.min(b.top_left.x);
+    let y0 = a.top_left.y.min(b.top_left.y);
+    let a_x1 = a.top_left.x + a.size.width as i32;
+    let a_y1 = a.top_left.y + a.size.height as i32;
+    let b_x1 = b.top_left.x + b.size.width as i32;
+    let b_y1 = b.top_left.y + b.size.height as i32;
+    rect_from_bounds(x0, y0, a_x1.max(b_x1), a_y1.max(b_y1))
+}
+
+/// True when the two rectangles share at least one pixel column and row.
+#[allow(
+    clippy::cast_possible_wrap,
+    reason = "rectangle sizes are canvas-sized (320x240); u32 to i32 is lossless here"
+)]
+#[allow(clippy::similar_names)] // x/y-coordinate pairs are the intended spelling.
+const fn rects_intersect(a: Rectangle, b: Rectangle) -> bool {
+    let a_x1 = a.top_left.x + a.size.width as i32;
+    let a_y1 = a.top_left.y + a.size.height as i32;
+    let b_x1 = b.top_left.x + b.size.width as i32;
+    let b_y1 = b.top_left.y + b.size.height as i32;
+    a.top_left.x < b_x1 && b.top_left.x < a_x1 && a.top_left.y < b_y1 && b.top_left.y < a_y1
+}
+
+/// Conservative bounding box of one parabolic arc as drawn by
+/// [`draw_parabolic_arc`]: per-column rectangles of height `stroke_w`
+/// centred (top-aligned minus `stroke_w / 2`) on the curve
+/// `y = cy + sag · (1 − u²)`, `u ∈ [−1, 1]`. Curve y spans
+/// `[min(cy, cy+sag), max(cy, cy+sag)]` (endpoints at cy, peak at cy+sag).
+#[allow(
+    clippy::cast_possible_wrap,
+    reason = "stroke widths are small u32 values; half fits i32"
+)]
+#[allow(clippy::similar_names)] // x/y-coordinate pairs are the intended spelling.
+fn arc_bounds(cx: i32, cy: i32, half_w: u16, sag: i32, stroke_w: u32) -> Rectangle {
+    let hw = i32::from(half_w);
+    let half_stroke = (stroke_w / 2) as i32;
+    let rest = (stroke_w - stroke_w / 2) as i32;
+    let y_lo = cy.min(cy + sag) - half_stroke - DIFF_BOUNDS_PAD;
+    let y_hi = cy.max(cy + sag) + rest + DIFF_BOUNDS_PAD;
+    rect_from_bounds(
+        cx - hw - DIFF_BOUNDS_PAD,
+        y_lo,
+        cx + hw + 1 + DIFF_BOUNDS_PAD,
+        y_hi,
+    )
+}
+
+/// Conservative bounding box of one filled ellipse (open-mouth shape).
+fn ellipse_bounds(cx: i32, cy: i32, radius_x: u16, height: u16) -> Rectangle {
+    let hw = i32::from(radius_x);
+    let half_h = i32::from(height / 2);
+    let total_h = i32::from(height);
+    rect_from_bounds(
+        cx - hw - DIFF_BOUNDS_PAD,
+        cy - half_h - DIFF_BOUNDS_PAD,
+        cx + hw + DIFF_BOUNDS_PAD,
+        cy - half_h + total_h + DIFF_BOUNDS_PAD,
+    )
+}
+
+/// Conservative bounding box of the resting horizontal line mouth.
+/// e-g `Line` stroke extends `stroke/2` beyond the endpoints (caps) and
+/// perpendicular to the segment; `DIFF_BOUNDS_PAD` covers both.
+#[allow(
+    clippy::cast_possible_wrap,
+    reason = "line widths are small u32 values; half fits i32"
+)]
+#[allow(clippy::similar_names)] // x/y-coordinate pairs are the intended spelling.
+fn line_bounds(cx: i32, cy: i32, half_w: u16, stroke_w: u32) -> Rectangle {
+    let hw = i32::from(half_w);
+    let half_stroke = (stroke_w / 2) as i32;
+    rect_from_bounds(
+        cx - hw - half_stroke - DIFF_BOUNDS_PAD,
+        cy - half_stroke - DIFF_BOUNDS_PAD,
+        cx + hw + half_stroke + DIFF_BOUNDS_PAD,
+        cy + half_stroke + DIFF_BOUNDS_PAD,
+    )
+}
+
+/// Bounding box of one eye, mirroring [`draw_eye`]'s decision tree so the
+/// diff erase region always covers the pixels the draw path produces.
+#[allow(
+    clippy::cast_possible_wrap,
+    reason = "scaled radii and heights are small u16 values"
+)]
+#[allow(clippy::similar_names)] // x/y-coordinate pairs are the intended spelling.
+fn eye_bounds(eye: &Eye, curve: i8, scale: u8) -> Rectangle {
+    let scaled_rx = scale_radius(eye.radius_x, scale);
+    let scaled_ry = scale_radius(eye.radius_y, scale);
+    let height = scaled_height(scaled_ry, eye.weight);
+    let cx = eye.center.x;
+    let cy = eye.center.y;
+
+    if matches!(eye.phase, EyePhase::Closed) || height == 0 {
+        let sag = -i32::from(scaled_ry) / CLOSED_EYE_SAG_DIVISOR;
+        return arc_bounds(cx, cy, scaled_rx, sag, EYE_ARC_WIDTH);
+    }
+
+    if curve == 0 {
+        let width = scaled_rx.saturating_mul(2);
+        let half_w = i32::from(width / 2);
+        let half_h = i32::from(height / 2);
+        let total_h = i32::from(height);
+        return rect_from_bounds(
+            cx - half_w - DIFF_BOUNDS_PAD,
+            cy - half_h - DIFF_BOUNDS_PAD,
+            cx + half_w + DIFF_BOUNDS_PAD,
+            cy - half_h + total_h + DIFF_BOUNDS_PAD,
+        );
+    }
+
+    let sag = -i32::from(curve) * i32::from(scaled_ry) / 100;
+    arc_bounds(cx, cy, scaled_rx, sag, EYE_ARC_WIDTH)
+}
+
+/// Bounding box of one cheek circle pair, mirroring [`draw_cheek`].
+#[allow(
+    clippy::cast_possible_wrap,
+    reason = "scaled radii are small u16 values; diameter constants fit i32"
+)]
+#[allow(clippy::similar_names)] // x/y-coordinate pairs are the intended spelling.
+fn cheek_bounds(eye: &Eye, scale: u8) -> Rectangle {
+    let scaled_ry = scale_radius(eye.radius_y, scale);
+    let cheek_top = eye.center.y + i32::from(scaled_ry) + CHEEK_VERTICAL_GAP;
+    let outer_half = (CHEEK_OUTER_DIAMETER / 2) as i32;
+    let diameter = CHEEK_OUTER_DIAMETER as i32;
+    rect_from_bounds(
+        eye.center.x - outer_half - DIFF_BOUNDS_PAD,
+        cheek_top - DIFF_BOUNDS_PAD,
+        eye.center.x - outer_half + diameter + DIFF_BOUNDS_PAD,
+        cheek_top + diameter + DIFF_BOUNDS_PAD,
+    )
+}
+
+impl Face {
+    /// Classify which visible element groups changed between `prev` and
+    /// `self`. Returns `None` when the diff-redraw path cannot be used and
+    /// the caller must fall back to [`Face::draw`]:
+    ///
+    /// - palette, geometry, or any overlay (decorator / bubble / battery)
+    ///   changed — they repaint regions outside the diff groups' bounds;
+    /// - nothing rendering-relevant changed (caller had a stale compare or
+    ///   only non-visual style fields moved).
+    ///
+    /// The mouth compare uses [`Face::mouth`]'s `PartialEq` (field-wise on
+    /// the `f32` `mouth_open`), so an identical float compares equal.
+    #[must_use]
+    pub fn diff(&self, prev: &Self) -> Option<FaceDiff> {
+        if self.palette != prev.palette
+            || self.geometry != prev.geometry
+            || self.decorator != prev.decorator
+            || self.bubble != prev.bubble
+            || self.battery_overlay != prev.battery_overlay
+        {
+            return None;
+        }
+        let base = prev.left_eye != self.left_eye
+            || prev.right_eye != self.right_eye
+            || prev.style.eye_curve != self.style.eye_curve
+            || prev.style.eye_scale != self.style.eye_scale
+            || prev.style.cheek_blush != self.style.cheek_blush;
+        let mouth = prev.mouth != self.mouth || prev.style.mouth_curve != self.style.mouth_curve;
+        if !base && !mouth {
+            return None;
+        }
+        Some(FaceDiff { base, mouth })
+    }
+
+    /// Bounding rectangle of the base face (eyes + cheeks) as drawn by
+    /// [`Face::draw`]. Cheeks only participate when `cheek_blush > 0`
+    /// (nothing is drawn otherwise).
+    fn base_bounds(&self) -> Rectangle {
+        let mut acc = eye_bounds(&self.left_eye, self.style.eye_curve, self.style.eye_scale);
+        acc = rect_union(
+            acc,
+            eye_bounds(&self.right_eye, self.style.eye_curve, self.style.eye_scale),
+        );
+        if self.style.cheek_blush > 0 {
+            acc = rect_union(acc, cheek_bounds(&self.left_eye, self.style.eye_scale));
+            acc = rect_union(acc, cheek_bounds(&self.right_eye, self.style.eye_scale));
+        }
+        acc
+    }
+
+    /// Bounding rectangle of the mouth as drawn by [`draw_mouth`],
+    /// mirroring its curve/weight/audio decision tree.
+    fn mouth_bounds(&self) -> Rectangle {
+        let curve = self.style.mouth_curve;
+        let cx = self.mouth.center.x;
+        let cy = self.mouth.center.y;
+
+        if curve != 0 {
+            let mut acc = arc_bounds(
+                cx,
+                cy,
+                self.mouth.radius_x,
+                i32::from(curve) * i32::from(self.mouth.radius_y) / 100,
+                LINE_WIDTH,
+            );
+            let audio_height = audio_open_height(self.mouth.mouth_open);
+            if audio_height > 0 {
+                acc = rect_union(
+                    acc,
+                    ellipse_bounds(cx, cy, self.mouth.radius_x, audio_height),
+                );
+            }
+            return acc;
+        }
+
+        let weight_height = scaled_height(self.mouth.radius_y, self.mouth.weight);
+        let audio_height = audio_open_height(self.mouth.mouth_open);
+        let height = weight_height.max(audio_height);
+        if height == 0 {
+            return line_bounds(cx, cy, self.mouth.radius_x, LINE_WIDTH);
+        }
+        ellipse_bounds(cx, cy, self.mouth.radius_x, height)
+    }
+
+    /// Repaint only the element groups that changed between `prev` and
+    /// `self`. Falls back to a full [`Face::draw`] when [`Face::diff`]
+    /// returns `None`.
+    ///
+    /// Unlike [`Face::draw`] this never calls `target.clear` — a full
+    /// background repaint would defeat the purpose. Instead it erases the
+    /// union of the changed groups' previous and current bounds with one
+    /// `fill_solid` per group, then redraws every element intersecting
+    /// that region (changed or not — erasing may clip an unchanged
+    /// neighbour's pixels). On a `Framebuffer` the erase and redraw fills
+    /// update the dirty-band tracker, so the subsequent band blit pushes
+    /// exactly the touched spans.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any `DrawTarget` error.
+    pub fn draw_diff<D>(&self, prev: &Self, target: &mut D) -> Result<(), D::Error>
+    where
+        D: DrawTarget<Color = Rgb565>,
+    {
+        let Some(diff) = self.diff(prev) else {
+            return self.draw(target);
+        };
+        let palette = self.palette.colors();
+
+        let base_prev = prev.base_bounds();
+        let base_cur = self.base_bounds();
+        let mouth_prev = prev.mouth_bounds();
+        let mouth_cur = self.mouth_bounds();
+
+        let mut erase: Option<Rectangle> = None;
+        if diff.base {
+            erase = Some(rect_union(
+                rect_union(base_prev, base_cur),
+                erase.unwrap_or(base_cur),
+            ));
+        }
+        if diff.mouth {
+            erase = Some(rect_union(
+                rect_union(mouth_prev, mouth_cur),
+                erase.unwrap_or(mouth_cur),
+            ));
+        }
+        let erase = erase.unwrap_or_else(|| self.base_bounds());
+
+        // An unchanged group whose pixels the erase clipped must be
+        // redrawn, or the erased pixels stay background forever.
+        let redraw_base = diff.base || rects_intersect(base_cur, erase);
+        let redraw_mouth = diff.mouth || rects_intersect(mouth_cur, erase);
+
+        target.fill_solid(&erase, palette.background)?;
+
+        if redraw_base {
+            // Canonical draw order (see `Face::draw`): cheeks under eyes.
+            if self.style.cheek_blush > 0 {
+                draw_cheek(
+                    &self.left_eye,
+                    self.style.cheek_blush,
+                    self.style.eye_scale,
+                    palette,
+                    target,
+                )?;
+                draw_cheek(
+                    &self.right_eye,
+                    self.style.cheek_blush,
+                    self.style.eye_scale,
+                    palette,
+                    target,
+                )?;
+            }
+            draw_eye(
+                &self.left_eye,
+                self.style.eye_curve,
+                self.style.eye_scale,
+                palette.eye,
+                target,
+            )?;
+            draw_eye(
+                &self.right_eye,
+                self.style.eye_curve,
+                self.style.eye_scale,
+                palette.eye,
+                target,
+            )?;
+        }
+        if redraw_mouth {
+            draw_mouth(&self.mouth, self.style.mouth_curve, palette.mouth, target)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 #[allow(
     clippy::cast_possible_truncation,
@@ -1229,6 +1593,97 @@ const fn segment_count(bucket: BatteryBucket) -> u8 {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_detects_mouth_only_change() {
+        let f0 = Face::default();
+        let mut f1 = f0;
+        f1.mouth.mouth_open = 0.7;
+        let d = f1.diff(&f0).expect("mouth-only change must diff");
+        assert!(d.mouth, "mouth group changed");
+        assert!(!d.base, "base group unchanged");
+    }
+
+    #[test]
+    fn diff_detects_blink_and_emotion_style_changes() {
+        let f0 = Face::default();
+        let mut blink = f0;
+        blink.left_eye.weight = 0;
+        blink.right_eye.weight = 0;
+        let d = blink.diff(&f0).expect("blink must diff");
+        assert!(d.base && !d.mouth, "blink touches base only");
+
+        let mut emotion = f0;
+        emotion.style.eye_curve = 80;
+        emotion.style.cheek_blush = 200;
+        let d = emotion.diff(&f0).expect("emotion style change must diff");
+        assert!(d.base, "eye_curve + blush touch base");
+
+        // Non-visual style fields must NOT trigger a base diff.
+        let mut cadence = f0;
+        cadence.style.blink_rate_scale = 10;
+        cadence.style.breath_depth_scale = 250;
+        assert!(
+            cadence.diff(&f0).is_none(),
+            "non-visual style fields are invisible"
+        );
+    }
+
+    #[test]
+    fn diff_bails_on_palette_geometry_overlay_changes() {
+        let f0 = Face::default();
+        let mut pal = f0;
+        pal.palette = crate::palette::Palette::Dark;
+        assert!(
+            pal.diff(&f0).is_none(),
+            "palette change falls back to full draw"
+        );
+
+        let mut geo = f0;
+        geo.set_geometry(crate::face::FaceGeometry::Chibi);
+        assert!(
+            geo.diff(&f0).is_none(),
+            "geometry change falls back to full draw"
+        );
+
+        let mut bubble = f0;
+        bubble.bubble = Some(crate::bubble::BubbleState::hold_for(
+            "hi",
+            crate::clock::Instant::from_millis(0),
+            1_000,
+        ));
+        assert!(
+            bubble.diff(&f0).is_none(),
+            "bubble appearance falls back to full draw"
+        );
+    }
+
+    #[test]
+    fn diff_bails_when_nothing_relevant_changed() {
+        let f0 = Face::default();
+        assert!(f0.diff(&f0).is_none());
+    }
+
+    #[test]
+    fn element_bounds_are_independent_of_phase_defaults() {
+        // The bounds helpers must not panic on edge inputs (zero radii,
+        // zero stroke, closed phase) — the golden pixel tests in
+        // stackchan-sim verify containment; this verifies totality.
+        let eye = Eye {
+            center: crate::face::Point::new(160, 110),
+            radius_x: 0,
+            radius_y: 0,
+            phase: crate::face::EyePhase::Closed,
+            weight: 0,
+            open_weight: 100,
+        };
+        let b = eye_bounds(&eye, 0, 0);
+        assert!(b.size.width > 0 && b.size.height > 0);
+
+        let f = Face::default();
+        assert!(f.base_bounds().size.width > 0);
+        assert!(f.mouth_bounds().size.width > 0);
+    }
 
     #[test]
     fn scaled_height_bounds() {
