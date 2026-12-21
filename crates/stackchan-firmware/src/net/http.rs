@@ -90,6 +90,11 @@
 //!   write the latest QVGA RGB565 frame to `/sd/CAPTURE.565`; returns
 //!   `202 Accepted`. The SD write happens asynchronously inside the
 //!   camera task and stalls render for ~200 ms during the SPI burst.
+//! - `GET /boot/mode` — current boot mode (`normal` / `recovery`), the
+//!   RTC-backed consecutive-crash streak, and uptime. Read-only, open.
+//! - `POST /boot/mode` — JSON body `{"mode":"recovery"|"normal"}`.
+//!   Stores the override in RTC RAM for the next boot; pair with
+//!   `POST /restart` to apply it. Auth-gated like all POST routes.
 //! - `POST /restart` — empty body. Returns `202 Accepted` and triggers
 //!   an `esp_hal::system::software_reset` ~200 ms later (after the
 //!   response drains). Always requires an authenticated token, even
@@ -152,9 +157,9 @@ use stackchan_net::http_parse::{
 };
 
 use super::respond::{
-    HttpError, events_body, hardware_status_body, health_body, sensor_history_body, sensors_body,
-    state_body, tasks_body, write_dashboard, write_json, write_no_content, write_status_for_error,
-    write_text,
+    HttpError, boot_mode_body, events_body, hardware_status_body, health_body, sensor_history_body,
+    sensors_body, state_body, tasks_body, write_dashboard, write_json, write_no_content,
+    write_status_for_error, write_text,
 };
 use super::snapshot::{self, AvatarSnapshot};
 use super::wifi::{LINK_READY, WIFI_RECONFIG, WifiCreds};
@@ -456,6 +461,8 @@ async fn serve_one(socket: &mut TcpSocket<'_>) -> Result<(), HttpError> {
     match (method, path) {
         ("GET", "/" | "/index.html") => write_dashboard(socket).await,
         ("GET", "/health") => write_json(socket, 200, &health_body()).await,
+        ("GET", "/boot/mode") => write_json(socket, 200, &boot_mode_body()).await,
+        ("POST", "/boot/mode") => handle_post_boot_mode(socket, body).await,
         ("GET", "/state") => write_json(socket, 200, &state_body(snapshot::read())).await,
         ("GET", "/state/stream") => handle_state_stream(socket).await,
         ("GET", "/state/ws") => {
@@ -2283,6 +2290,38 @@ async fn handle_post_firmware_update(
             write_text(socket, status, msg).await
         }
     }
+}
+
+/// `POST /boot/mode` — request the mode for the *next* boot. Body is
+/// `{"mode":"recovery"}` or `{"mode":"normal"}`. The override is stored
+/// in RTC RAM and consumed at boot, so it survives the `POST /restart`
+/// that follows. Auth is enforced by the outer gate (POST).
+async fn handle_post_boot_mode(socket: &mut TcpSocket<'_>, body: &str) -> Result<(), HttpError> {
+    let mode = if body.contains("\"recovery\"") {
+        Some(crate::boot_state::RequestedMode::Recovery)
+    } else if body.contains("\"normal\"") {
+        Some(crate::boot_state::RequestedMode::Normal)
+    } else {
+        None
+    };
+    let Some(mode) = mode else {
+        return write_text(
+            socket,
+            400,
+            "boot/mode requires {\"mode\":\"recovery\"|\"normal\"}\n",
+        )
+        .await;
+    };
+    crate::boot_state::request(mode);
+    crate::event_log::record(
+        crate::event_log::Kind::Lifecycle,
+        match mode {
+            crate::boot_state::RequestedMode::Recovery => "boot mode → recovery requested",
+            crate::boot_state::RequestedMode::Normal => "boot mode → normal requested",
+        },
+    );
+    defmt::info!("http: boot mode requested for next boot");
+    write_json(socket, 200, &boot_mode_body()).await
 }
 
 /// `POST /restart` — write the response, briefly let the TCP buffer

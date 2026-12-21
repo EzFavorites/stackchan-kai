@@ -68,7 +68,7 @@ use esp_hal::{
     },
     system::Stack,
     time::Rate,
-    timer::timg::TimerGroup,
+    timer::timg::{MwdtStage, TimerGroup, Wdt},
 };
 use framebuffer::{Framebuffer, HEIGHT as FB_HEIGHT, WIDTH as FB_WIDTH};
 use mipidsi::{
@@ -121,30 +121,45 @@ esp_bootloader_esp_idf::esp_app_desc!();
 #[used]
 static _APP_DESC_ANCHOR: &esp_bootloader_esp_idf::EspAppDesc = &ESP_APP_DESC;
 
-/// Panic handler. Records the panic into the persistent crash latch
-/// and then halts in place instead of resetting.
+/// Panic handler. Records the panic into the persistent crash latch,
+/// increments the RTC-backed crash streak, then soft-resets.
 ///
-/// Halt (rather than `software_reset`) is deliberate during development:
-/// an auto-reboot loop on a deterministic boot-time panic floods the defmt
-/// console and destroys the crime scene. Halting leaves the last log line,
-/// register state and RTC latch intact for inspection. The snapshot is
-/// still written to `/sd/CRASH.LOG` on the *next* manual reset / reflash
-/// via the boot path in `crash.rs`.
+/// Reset (rather than halting) keeps the device reachable: a halt leaves
+/// the chip parked with no HTTP and no USB until a human intervenes —
+/// the exact failure mode that made bench calibration unrecoverable.
+/// The reboot-loop risk is handled at boot time instead: [`boot_state`]
+/// counts consecutive panics and, after `CRASH_STREAK_LIMIT`, comes up
+/// in Recovery mode with the risky subsystems gated off. So a
+/// deterministic boot-time panic resets a bounded number of times, then
+/// lands in a state where the operator can still reach it over HTTP.
 ///
-/// To restore auto-recovery for unattended deployment, replace the halt
-/// loop below with `esp_hal::system::software_reset()`.
+/// The latch is written *before* the reset; RTC fast RAM survives, so the
+/// next boot's `crash::consume_latch()` still delivers the snapshot to
+/// `/sd/CRASH.LOG`.
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     defmt::error!("panic: {}", defmt::Display2Format(info));
     stackchan_firmware::crash::record_panic(info);
-    defmt::error!("PANIC HALTED — manual reset required (snapshot saved to RTC latch)");
-    // Diverging terminator that does not touch the reset peripheral. The
-    // embassy watchdog is a software task only (no hardware TWDT), so it
-    // cannot pull the chip out of this loop.
-    loop {
-        core::hint::spin_loop();
-    }
+    stackchan_firmware::boot_state::note_panic();
+    defmt::error!("PANIC RESET — streak saved to RTC latch; rebooting");
+    esp_hal::system::software_reset();
 }
+
+/// Consecutive panics before the next boot comes up in Recovery mode.
+/// Below this, an isolated crash self-heals via `software_reset` and the
+/// streak is cleared by the health task after `HEALTH_WINDOW_MS`.
+const CRASH_STREAK_LIMIT: u32 = 3;
+
+/// Uptime after which the firmware is considered stable and the crash
+/// streak is cleared. 30 s covers boot, Wi-Fi join, and the first render
+/// frames — the window in which boot-time panics normally fire.
+const HEALTH_WINDOW_MS: u64 = 30_000;
+
+/// Hardware watchdog timeout. `watchdog_task` feeds it every 5 s; a
+/// wedged task that stops the executor lets this expire and hard-resets
+/// the chip. 20 s = four missed feeds, tolerant of transient scheduling
+/// jitter but far shorter than any unattended hang is acceptable.
+const HW_WDT_TIMEOUT: esp_hal::time::Duration = esp_hal::time::Duration::from_secs(20);
 
 /// Internal SRAM heap, registered first so short-lived allocations (embassy
 /// task arena, defmt buffers) stay in fast on-chip RAM. The 150 KiB
@@ -1661,6 +1676,17 @@ async fn ota_trial_task() {
     stackchan_firmware::ota::confirm_after_trial().await;
 }
 
+/// Clears the crash streak after the firmware has stayed up for a full
+/// health window. A single isolated panic then self-heals without ever
+/// reaching Recovery mode; only *consecutive* crashes within the window
+/// accumulate toward the limit.
+#[embassy_executor::task]
+async fn health_task() {
+    Timer::after(Duration::from_millis(HEALTH_WINDOW_MS)).await;
+    stackchan_firmware::boot_state::note_healthy();
+    defmt::info!("health: stable {=u64} s — crash streak cleared", HEALTH_WINDOW_MS / 1000);
+}
+
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
     let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
@@ -1679,6 +1705,41 @@ async fn main(spawner: Spawner) -> ! {
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0);
+
+    // ---- Reliability: boot mode + hardware watchdog -----------------
+    // Decide Normal vs Recovery from the RTC-backed streak BEFORE any
+    // subsystem that can panic is brought up. A manual `POST /restart`
+    // override wins over the streak (so an operator can force either
+    // mode); otherwise three consecutive panics trip Recovery.
+    let requested = stackchan_firmware::boot_state::take_request();
+    let streak = stackchan_firmware::boot_state::crash_streak();
+    let recovery = match requested {
+        Some(stackchan_firmware::boot_state::RequestedMode::Recovery) => true,
+        Some(stackchan_firmware::boot_state::RequestedMode::Normal) => false,
+        None => streak >= CRASH_STREAK_LIMIT,
+    };
+    // Recovery is a soft landing, not a permanent state: clear the
+    // streak so a healthy Recovery boot does not stay pinned there.
+    if recovery {
+        stackchan_firmware::boot_state::note_healthy();
+    }
+    stackchan_firmware::boot_state::set_current_mode(recovery);
+    defmt::info!(
+        "boot mode: {=str} (crash_streak={=u32}, requested={=bool})",
+        if recovery { "recovery" } else { "normal" },
+        streak,
+        requested.is_some(),
+    );
+
+    // Arm the TIMG0 hardware watchdog. `esp_hal::init()` disables all
+    // WDTs, so without this a wedged executor hangs forever with no
+    // path back. `watchdog_task` feeds it every 5 s; four missed feeds
+    // (20 s) hard-reset the chip. Recovery mode gets the same guard.
+    let mut hw_wdt = Wdt::<esp_hal::peripherals::TIMG0<'static>>::new();
+    hw_wdt.set_timeout(MwdtStage::Stage0, HW_WDT_TIMEOUT);
+    hw_wdt.enable();
+    stackchan_firmware::watchdog::install_hw_wdt(hw_wdt);
+    defmt::info!("hw watchdog: armed, {=u64} s timeout", HW_WDT_TIMEOUT.as_secs());
 
     // Runs before LCD, SD, or radio bring-up so a crashing update
     // rolls back before it can crash again. Peeks the crash latch
@@ -1801,11 +1862,15 @@ async fn main(spawner: Spawner) -> ! {
     // edge (see `sd_spi.rs`). A missing card or unparseable file is
     // not fatal: the firmware logs a warn and uses `Config::default`.
     let sd_cs = Output::new(peripherals.GPIO4, Level::High, OutputConfig::default());
-    let net_config = match storage::Storage::mount(spi_bus, sd_cs) {
+    let mut net_config = match storage::Storage::mount(spi_bus, sd_cs) {
         Ok(mut sd) => {
             let cfg = match sd.read_config() {
                 Ok(c) => {
                     storage::log_config_summary(&c);
+                    // Mirror credentials into RTC RAM so a later boot
+                    // whose SD card is unreadable can still join Wi-Fi
+                    // and stay reachable for recovery.
+                    stackchan_firmware::boot_state::cache_wifi(&c.wifi.ssid, &c.wifi.psk);
                     c
                 }
                 Err(e) => {
@@ -1830,7 +1895,15 @@ async fn main(spawner: Spawner) -> ! {
             // write is logged but not fatal — defmt still has the
             // panic line for anyone watching the console.
             if let Some(snap) = &crash {
-                let log = stackchan_firmware::crash::render_log_entry(snap, "panic");
+                // Record the true hardware reset cause (software reset
+                // from the panic handler, power-on, brown-out, WDT...).
+                // Previously this was hardcoded to "panic", which hid
+                // whether the recovery path actually reset the chip.
+                let reason = esp_hal::system::reset_reason().map_or_else(
+                    || alloc::string::String::from("unknown"),
+                    |r| alloc::format!("{r:?}"),
+                );
+                let log = stackchan_firmware::crash::render_log_entry(snap, &reason);
                 // Match the SD-write outcome so a failure logs the
                 // panic body to defmt; without this the message
                 // disappears across the reboot if SD write fails.
@@ -1882,6 +1955,21 @@ async fn main(spawner: Spawner) -> ! {
             stackchan_net::Config::default()
         }
     };
+
+    // Reliability: if the SD card was unreadable but a previous boot
+    // mirrored credentials into RTC RAM, restore them so Wi-Fi still
+    // comes up and the device remains reachable for recovery. Without
+    // this, an SD fault means empty SSID → no network → no way in.
+    if net_config.wifi.ssid.trim().is_empty()
+        && let Some((ssid, psk)) = stackchan_firmware::boot_state::cached_wifi()
+    {
+        defmt::warn!(
+            "wifi: SD credentials unavailable — using RTC-cached SSID {=str}",
+            ssid.as_str()
+        );
+        net_config.wifi.ssid = ssid;
+        net_config.wifi.psk = psk;
+    }
     // Cryptographic-grade entropy for BLE Secure Connections pairing.
     // `TrngSource` mixes the ESP32-S3's RNG block with ADC1 noise; once
     // active, `Trng::try_new()` succeeds anywhere in the firmware.
@@ -2098,7 +2186,14 @@ async fn main(spawner: Spawner) -> ! {
     }
     let mut model_str = heapless::String::<32>::new();
     let _ = model_str.push_str(&net_config.behavior.wake_word_model);
-    let wake_word_enabled = net_config.behavior.wake_word_enabled;
+    // Recovery mode gates off the most recently introduced, highest-
+    // risk subsystem (WakeNet / ESP-SR) so a deterministic crash there
+    // cannot pin the device in a reset loop. The operator can still
+    // reach HTTP to diagnose and explicitly leave Recovery.
+    let wake_word_enabled = net_config.behavior.wake_word_enabled && !recovery;
+    if recovery && net_config.behavior.wake_word_enabled {
+        defmt::warn!("recovery: WakeNet gated off (suspected crash source)");
+    }
     // `wake_word_task` is spawned onto the second core's executor
     // alongside the camera task below — see the `start_second_core`
     // block after `camera_periph` is assembled.
@@ -2316,6 +2411,21 @@ async fn main(spawner: Spawner) -> ! {
     if let Err(e) = spawner.spawn(watchdog_task()) {
         defmt::panic!("spawn watchdog_task failed: {}", defmt::Debug2Format(&e));
     }
+    if let Err(e) = spawner.spawn(health_task()) {
+        defmt::panic!("spawn health_task failed: {}", defmt::Debug2Format(&e));
+    }
+
+    // Recovery mode: park the head via the operator-sleep path. The
+    // sleep task releases servo torque and stops issuing poses, which
+    // removes the current spikes that made USB-Serial-JTAG drop during
+    // calibration — the bus stays up so the device remains reachable.
+    // Uses the existing, runtime-verified sleep gate rather than
+    // skipping `head_task` (which owns the servo driver peripheral).
+    if recovery {
+        sleep::SLEEP_SIGNAL.signal(sleep::SleepState::Sleeping);
+        defmt::warn!("recovery: head parked (sleep), WakeNet gated — HTTP remains up");
+    }
+
     if boot_image == stackchan_firmware::ota::BootImage::Trial
         && let Err(e) = spawner.spawn(ota_trial_task())
     {

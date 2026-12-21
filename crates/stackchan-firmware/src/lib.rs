@@ -47,6 +47,7 @@ pub mod runtime_store;
 pub mod sd_spi;
 pub mod sensor_history;
 pub mod sensor_hub;
+pub mod boot_state;
 pub mod servo_power;
 pub mod shared_i2c;
 pub mod sleep;

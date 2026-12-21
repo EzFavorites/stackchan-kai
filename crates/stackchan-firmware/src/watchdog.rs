@@ -16,11 +16,41 @@
 //! iteration — a few cycles, no embassy task wake, no contention with
 //! the existing Signal semantics.
 
+// The hardware WDT handle is installed once at boot and fed only by
+// `run_watchdog_loop`. A `static mut Option` avoids pulling a mutex into
+// the feed path; there is exactly one installer and one feeder, and the
+// feed happens inside the single watchdog task, so no aliasing exists.
+#![allow(unsafe_code)]
+
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_time::{Duration, Ticker};
+use esp_hal::peripherals::TIMG0;
+use esp_hal::timer::timg::Wdt;
+
+/// Hardware WDT installed at boot, fed once per supervisor tick.
+static mut HW_WDT: Option<Wdt<TIMG0<'static>>> = None;
+
+/// Install the hardware watchdog handle. Called once, before any task
+/// spawns, from `main`. The WDT is already enabled by the caller.
+pub fn install_hw_wdt(wdt: Wdt<TIMG0<'static>>) {
+    unsafe {
+        *core::ptr::addr_of_mut!(HW_WDT) = Some(wdt);
+    }
+}
+
+/// Feed the hardware watchdog. Called once per `WATCHDOG_PERIOD_MS` tick
+/// by [`run_watchdog_loop`]. No-op if no WDT was installed (host tests,
+/// or a build path that skips arming).
+pub fn feed_hw_wdt() {
+    unsafe {
+        if let Some(wdt) = (*core::ptr::addr_of_mut!(HW_WDT)).as_mut() {
+            wdt.feed();
+        }
+    }
+}
 
 /// How often the watchdog task wakes to check every channel. 5 s gives
 /// even the slowest producer (1 Hz power task) a comfortable margin —
@@ -242,6 +272,12 @@ pub async fn run_watchdog_loop() -> ! {
     );
     loop {
         ticker.next().await;
+        // Feed the hardware WDT unconditionally: its job is to detect
+        // a wedged executor (this task not running at all), not a single
+        // silent channel. Per-channel staleness stays a warn-only signal
+        // in `check_all` — resetting the chip for a quiet mic would be
+        // a false positive.
+        feed_hw_wdt();
         check_all();
     }
 }

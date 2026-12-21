@@ -231,6 +231,21 @@ pub(super) fn sensor_history_body(
     out
 }
 
+/// Serialise the `/boot/mode` body — current boot mode, crash streak,
+/// and uptime. Surfaced so an operator can tell whether the device came
+/// up in Recovery mode after a crash storm without a serial console.
+pub(super) fn boot_mode_body() -> String {
+    let recovery = crate::boot_state::is_recovery();
+    let streak = crate::boot_state::crash_streak();
+    let uptime_s = embassy_time::Instant::now().as_millis() / 1000;
+    format!(
+        "{{\"mode\":\"{}\",\"crash_streak\":{},\"uptime_s\":{}}}\n",
+        if recovery { "recovery" } else { "normal" },
+        streak,
+        uptime_s,
+    )
+}
+
 /// Serialise the `/tasks` body — per-channel watchdog health.
 pub(super) fn tasks_body(s: crate::watchdog::TasksSnapshot) -> String {
     use core::fmt::Write as _;

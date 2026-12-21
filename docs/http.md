@@ -34,6 +34,8 @@ beats pulling a full HTTP framework into the firmware target.
 | POST   | `/head/offsets`  | Update yaw + tilt zero-point offsets; persisted to SD |
 | GET    | `/crash`         | Most recent panic log (404 if none recorded)        |
 | POST   | `/crash/clear`   | Delete `/sd/CRASH.LOG` (idempotent)                 |
+| GET    | `/boot/mode`     | Current boot mode (`normal`/`recovery`), crash streak, uptime (open read) |
+| POST   | `/boot/mode`     | Request next boot mode: `{"mode":"recovery"\|"normal"}`; pair with `POST /restart` |
 | POST   | `/emotion`       | Set affect with hold timer                          |
 | POST   | `/look-at`       | Aim head + eyes with hold timer                     |
 | POST   | `/reset`         | Clear active emotion / look-at hold                 |
@@ -58,6 +60,30 @@ Write routes (`PUT`, all `POST`) require `Authorization: Bearer <token>`
 when `auth.token` is configured. Reads are always unauthenticated.
 `POST /firmware/update` is stricter: it needs a token even when
 `auth.token` is empty, and answers `401` until one is configured.
+
+## Boot reliability & Recovery mode
+
+The firmware keeps the device reachable after a crash instead of halting:
+
+- On panic, the handler writes the crash latch, increments an RTC-backed
+  `crash_streak`, and soft-resets. `/crash` still reports the snapshot —
+  its `reset_reason` field now records the true hardware cause
+  (e.g. `CoreSw`, `CoreMwdt0`) rather than a hardcoded `panic`.
+- A stable 30 s uptime clears the streak (`health_task`), so an isolated
+  crash self-heals. **Three consecutive crashes** within that window
+  make the next boot come up in **Recovery mode**.
+- Recovery mode parks the head (existing sleep gate, torque released),
+  gates off WakeNet, and keeps the full HTTP control plane up — so the
+  device is reachable for diagnosis and OTA even if the crash source is
+  a UI/sensor subsystem. Wi-Fi credentials are mirrored into RTC RAM on
+  every successful SD read and reused if the SD card later fails, so a
+  card fault cannot cut off network access.
+- A TIMG0 hardware watchdog (20 s) is armed at boot and fed by
+  `watchdog_task` every 5 s; a wedged executor hard-resets the chip.
+- `GET /boot/mode` reports `{mode, crash_streak, uptime_s}`. To force
+  Recovery mode: `POST /boot/mode {"mode":"recovery"}` (auth required),
+  then `POST /restart`. To leave: `POST /boot/mode {"mode":"normal"}`,
+  then `POST /restart`.
 
 ## Live state
 
