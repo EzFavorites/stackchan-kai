@@ -793,3 +793,20 @@ tmux kill-session -t scfmr
 - `verify-perf` PASS 0 warning；loop p50 32 ms、p95 33、max 57（原 Happy 期 63–111）；0 PANIC、0 watchdog、0 read_pose 超时——§15.8 的连带异常全部消失。
 - perf 行新增尾字段 `emo/dec/bub/pal/att`（`Emotion::wire_byte`、装饰器/调色板/注意力索引），后续可用 check-perf 按表情归因成本；`draw-hi` 探针已移除。
 - 环境光暗房判定（<20 lux → Sleepy，>50 lux 唤醒）本身工作正常；白天验证表情周期时注意它会压制 EmotionCycle。
+
+### 15.10 LCD 通路优化：80 MHz SPI 试测 + 带间让出预算（2026-12-21 12:10–12:30）
+
+**改动 1：共享 SPI2 SCK 收敛为单常量并试测 80 MHz**（`3231beb`）
+- 三处手同步的 40 MHz 字面量（`main.rs` LCD bring-up、`sd_spi.rs` SD 事务后恢复、`storage.rs` SD priming 后恢复）收敛为 `sd_spi::LCD_SCK_HZ` 单一 `pub const`，试测只需改一个点。
+- SD init（400 kHz）与 SD data（25 MHz）速率不变，只动 LCD 侧总线速率。
+- 实测（camera disabled）：`blit_spi_us_avg` 4240→2706 µs（−36%）、`blit_active_us_avg` 7707→5823 µs（−24%）、整帧 blit 11023→8656 µs。SD 挂载与 wake-word 模型加载路径（共享总线）均正常。
+- ⚠️ 像素完整性需目检确认（用户离场期间无法看屏）；若花屏，回退 `LCD_SCK_HZ` 为 `40_000_000` 即可。
+
+**改动 2：带间让出预算**（本次提交）
+- 原逻辑在每个带边界无条件 `Timer::after(1ms)`（每边界 ~1.4 ms，与带宽短无关）。改为累计 active 时间 ≥ `BLIT_YIELD_BUDGET_US`（4000 µs）才真正让出。
+- 最坏连续 SPI 占持 = 预算 + 一个带（80 MHz 下 ~6 ms），仍小于 10 ms IMU 轮询周期；camera 整帧 12 带场景每 ~2 带让一次，行为不变。
+- 实测：`blit_yield_us_avg` 2710→~1200 µs（短带帧从 2 次 1 ms 睡眠降为 0–1 次）。
+
+**验证**：`verify-perf` PASS 0 warning；不变量全过（wake lagged=0、0 PANIC、read_pose 零超时、watchdog 静默）；boot complete 2.2 s。
+
+**环境备注**：USB 重枚举后端口变为 `/dev/cu.usbmodem1101`，`justfile` 的 `PORT` 仍硬编码 `/dev/cu.usbmodem1401`——端口漂移时需临时手动 espflash（`--port /dev/cu.usbmodem1101`）或改 justfile。另：遗留的 espflash monitor 进程会占住端口报 `Device or resource busy`，先 `kill` 再烧。

@@ -351,6 +351,16 @@ enum BlitSource<'a> {
     Camera(&'a [u8]),
 }
 
+/// Cumulative active blit time one `blit_banded` call may accumulate
+/// before inserting a real 1 ms inter-band yield. Yielding at every
+/// band boundary costs ~1.4 ms per boundary regardless of how short
+/// the bands are; with the budget in place a frame of 3 short bands
+/// (~2 ms active each) completes with at most one yield, while a
+/// camera-frame blit (12 full-width bands) still yields every ~2
+/// bands. The worst-case contiguous SPI hold is budget + one band
+/// (~6 ms at 80 MHz), comfortably inside the 10 ms IMU poll cadence.
+const BLIT_YIELD_BUDGET_US: u64 = 4_000;
+
 /// Per-blit work accounting returned by [`blit_banded`].
 ///
 /// The caller's wall-clock total splits into `active_us` (inside
@@ -388,6 +398,7 @@ struct BlitOutcome {
 async fn blit_banded(display: &mut LcdDisplay, source: BlitSource<'_>) -> BlitOutcome {
     lcd_spi_stats_reset();
     let mut stats = BlitStats::default();
+    let mut since_yield_us = 0u64;
     let row_pixels = FB_WIDTH as usize;
     for band in 0..BAND_COUNT {
         let Ok(band_index) = u32::try_from(band) else {
@@ -412,15 +423,19 @@ async fn blit_banded(display: &mut LcdDisplay, source: BlitSource<'_>) -> BlitOu
         if x0 >= x1 {
             continue;
         }
-        if stats.bands > 0 {
+        if stats.bands > 0 && since_yield_us >= BLIT_YIELD_BUDGET_US {
             // Give timer-driven tasks (10 ms IMU, 20 ms head, 16 ms
             // touch) a real scheduling point. `yield_now` re-queues this
             // task immediately and often runs it again before a timer
             // whose IRQ fired during the blocking band; sleeping 1 ms
             // keeps core-0 poll cadence within the watchdog budget.
+            // Only paid once the accumulated SPI hold since the last
+            // yield crosses the budget — short band runs finish with
+            // fewer (often zero) forced waits.
             let yield_t0 = embassy_time::Instant::now();
             Timer::after(Duration::from_millis(1)).await;
             stats.yield_us += yield_t0.elapsed().as_micros();
+            since_yield_us = 0;
         }
         let width = x1 - x0;
         let rect = Rectangle::new(
@@ -455,7 +470,9 @@ async fn blit_banded(display: &mut LcdDisplay, source: BlitSource<'_>) -> BlitOu
                 display.fill_contiguous(&rect, pixels)
             }
         };
-        stats.active_us += active_t0.elapsed().as_micros();
+        let band_active_us = active_t0.elapsed().as_micros();
+        stats.active_us += band_active_us;
+        since_yield_us += band_active_us;
         if let Err(e) = transfer {
             defmt::error!(
                 "render: blit failed at y={=u32}: {}",
