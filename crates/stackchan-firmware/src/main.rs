@@ -1898,6 +1898,7 @@ async fn main(spawner: Spawner) -> ! {
     }
     if let Err(e) = spawner.spawn(net::wifi::wifi_task(
         wifi_controller,
+        net_stack,
         net_config.wifi.ssid.clone(),
         net_config.wifi.psk.clone(),
     )) {

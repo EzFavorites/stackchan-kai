@@ -18,7 +18,7 @@
 use alloc::string::String;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use embassy_futures::select::{Either, select};
+use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_sync::watch::Watch;
@@ -108,6 +108,7 @@ const RETRY_BACKOFF_MS: [u64; 5] = [1_000, 2_000, 5_000, 10_000, 30_000];
 #[embassy_executor::task]
 pub async fn wifi_task(
     mut controller: WifiController<'static>,
+    stack: embassy_net::Stack<'static>,
     initial_ssid: String,
     initial_psk: String,
 ) -> ! {
@@ -162,9 +163,61 @@ pub async fn wifi_task(
             started = true;
         }
 
-        let next_creds = run_connect_loop(&mut controller, creds.ssid.as_str()).await;
+        let next_creds = run_connect_loop(&mut controller, stack, creds.ssid.as_str()).await;
         creds = next_creds;
     }
+}
+
+/// Outcome of one lease-probe tick in the live loop.
+enum LeaseProbe {
+    /// The STA dropped association between event waits — treat as the
+    /// disconnect event.
+    Dropped,
+    /// A lease is present (logged once on the first sighting).
+    Acquired,
+    /// Still leaseless; an RSSI-stamped heartbeat was logged.
+    Waiting,
+}
+
+/// One heartbeat tick. The disconnect event can race the 5 s timer:
+/// `is_connected()` guards against logging a phantom heartbeat for a
+/// link that just died. A transient radio error on the poll keeps
+/// the tick neutral (the disconnect event still owns detection).
+fn lease_probe(
+    controller: &WifiController<'static>,
+    stack: embassy_net::Stack<'static>,
+    had_lease: bool,
+) -> LeaseProbe {
+    if matches!(controller.is_connected(), Ok(false)) {
+        return LeaseProbe::Dropped;
+    }
+    stack.config_v4().map_or_else(
+        || {
+            match controller.rssi() {
+                Ok(rssi) => defmt::warn!(
+                    "wifi: associated, awaiting DHCP lease (rssi={=i32} dBm)",
+                    rssi
+                ),
+                Err(_) => {
+                    defmt::warn!("wifi: associated, awaiting DHCP lease (rssi unavailable)");
+                }
+            }
+            LeaseProbe::Waiting
+        },
+        |cfg| {
+            let addr = cfg.address.address();
+            if !had_lease {
+                defmt::info!(
+                    "wifi: DHCP lease acquired {}.{}.{}.{}",
+                    addr.octets()[0],
+                    addr.octets()[1],
+                    addr.octets()[2],
+                    addr.octets()[3],
+                );
+            }
+            LeaseProbe::Acquired
+        },
+    )
 }
 
 /// Sleeps forever without dropping the caller's stack — used by
@@ -178,11 +231,20 @@ async fn park_forever() -> ! {
     }
 }
 
+/// Heartbeat cadence while associated but leaseless. 5 s — enough
+/// resolution to correlate with a DHCP client's retry schedule
+/// (smoltcp retries at ~5 s intervals) without flooding the log.
+const LEASE_HEARTBEAT_PERIOD_S: u64 = 5;
+
 /// Connect / reconnect loop with exponential backoff *and* reconfig
 /// handling. Returns the new credentials when [`WIFI_RECONFIG`] fires;
 /// the caller (`wifi_task`) re-applies them via `set_config` and
 /// re-enters this loop.
-async fn run_connect_loop(controller: &mut WifiController<'static>, ssid: &str) -> WifiCreds {
+async fn run_connect_loop(
+    controller: &mut WifiController<'static>,
+    stack: embassy_net::Stack<'static>,
+    ssid: &str,
+) -> WifiCreds {
     let mut backoff_idx: usize = 0;
     loop {
         defmt::info!("wifi: connecting to ssid={=str}", ssid);
@@ -197,33 +259,57 @@ async fn run_connect_loop(controller: &mut WifiController<'static>, ssid: &str) 
                 LINK_READY.store(true, Ordering::Release);
                 backoff_idx = 0;
 
-                let live_outcome = select(
-                    controller.wait_for_event(WifiEvent::StaDisconnected),
-                    WIFI_RECONFIG.wait(),
-                )
-                .await;
-                match live_outcome {
-                    Either::First(()) => {
-                        defmt::warn!("wifi: link dropped; reconnecting");
-                        crate::event_log::record(
-                            crate::event_log::Kind::Warn,
-                            "wifi: link dropped",
-                        );
-                        WIFI_LINK_WATCH.sender().send(WifiLinkState::Disconnected);
-                    }
-                    Either::Second(new_creds) => {
-                        defmt::info!(
-                            "wifi: reconfig while connected (new ssid={=str})",
-                            new_creds.ssid.as_str()
-                        );
-                        // Best-effort disconnect before returning the
-                        // new creds: connect_async at the top of the
-                        // outer loop will reset the controller state
-                        // even if this fails, so a stuck disconnect
-                        // shouldn't strand the reconfig request.
-                        let _ = controller.disconnect_async().await;
-                        WIFI_LINK_WATCH.sender().send(WifiLinkState::Disconnected);
-                        return new_creds;
+                // Live loop: stay here while associated. A periodic
+                // timer races the disconnect/reconfig events; on each
+                // timer tick we check the DHCP lease and, while none
+                // has landed, log an RSSI-stamped heartbeat so a
+                // silent DHCP server shows up in the log instead of
+                // total silence.
+                let mut had_lease = false;
+                'live: loop {
+                    let live_outcome = select3(
+                        controller.wait_for_event(WifiEvent::StaDisconnected),
+                        WIFI_RECONFIG.wait(),
+                        Timer::after(Duration::from_secs(LEASE_HEARTBEAT_PERIOD_S)),
+                    )
+                    .await;
+                    match live_outcome {
+                        Either3::First(()) => {
+                            defmt::warn!("wifi: link dropped; reconnecting");
+                            crate::event_log::record(
+                                crate::event_log::Kind::Warn,
+                                "wifi: link dropped",
+                            );
+                            WIFI_LINK_WATCH.sender().send(WifiLinkState::Disconnected);
+                            break 'live;
+                        }
+                        Either3::Second(new_creds) => {
+                            defmt::info!(
+                                "wifi: reconfig while connected (new ssid={=str})",
+                                new_creds.ssid.as_str()
+                            );
+                            // Best-effort disconnect before returning the
+                            // new creds: connect_async at the top of the
+                            // outer loop will reset the controller state
+                            // even if this fails, so a stuck disconnect
+                            // shouldn't strand the reconfig request.
+                            let _ = controller.disconnect_async().await;
+                            WIFI_LINK_WATCH.sender().send(WifiLinkState::Disconnected);
+                            return new_creds;
+                        }
+                        Either3::Third(()) => match lease_probe(controller, stack, had_lease) {
+                            LeaseProbe::Dropped => {
+                                defmt::warn!("wifi: link dropped (poll); reconnecting");
+                                crate::event_log::record(
+                                    crate::event_log::Kind::Warn,
+                                    "wifi: link dropped",
+                                );
+                                WIFI_LINK_WATCH.sender().send(WifiLinkState::Disconnected);
+                                break 'live;
+                            }
+                            LeaseProbe::Acquired => had_lease = true,
+                            LeaseProbe::Waiting => had_lease = false,
+                        },
                     }
                 }
             }
