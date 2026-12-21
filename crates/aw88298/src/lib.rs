@@ -120,29 +120,39 @@ pub const VOLUME_MAX_DB: i8 = 0;
 const RESET_SETTLE_MS: u32 = 5;
 
 /// Supported I²S sample rates. Nibble value written into `REG_I2SCTRL`.
+///
+/// The discriminants are the AW88298 sample-rate index from esp-adf's
+/// `aw88298_config_sample()` (not a frequency ID). They must match that
+/// table exactly: the codec consumes the I²S bitstream at this rate, so
+/// a mismatch speeds up / slows down playback and adds distortion.
+/// Notably 16 kHz is `0x03` — an earlier off-by-one mapping wrote `0x04`,
+/// which the codec reads as 22.05 kHz (1.378× too fast, with audible
+/// artefacts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SampleRate {
-    /// 8 kHz.
-    Hz8000 = 0x01,
+    /// 8 kHz (codec default, index 0).
+    Hz8000 = 0x00,
     /// 11.025 kHz.
-    Hz11025 = 0x02,
+    Hz11025 = 0x01,
     /// 12 kHz.
-    Hz12000 = 0x03,
+    Hz12000 = 0x02,
     /// 16 kHz. Default for the firmware's voice pipeline.
-    Hz16000 = 0x04,
+    Hz16000 = 0x03,
     /// 22.05 kHz.
-    Hz22050 = 0x05,
+    Hz22050 = 0x04,
     /// 24 kHz.
-    Hz24000 = 0x06,
+    Hz24000 = 0x05,
     /// 32 kHz.
-    Hz32000 = 0x07,
+    Hz32000 = 0x06,
     /// 44.1 kHz.
-    Hz44100 = 0x08,
+    Hz44100 = 0x07,
     /// 48 kHz.
-    Hz48000 = 0x09,
+    Hz48000 = 0x08,
     /// 96 kHz.
-    Hz96000 = 0x0A,
+    Hz96000 = 0x09,
+    /// 192 kHz.
+    Hz192000 = 0x0A,
 }
 
 /// Driver error type.
@@ -446,8 +456,8 @@ mod tests {
         assert_eq!(writes[1], [REG_SYSCTRL, 0x40, 0x40]);
         // SYSCTRL2 muted (0x0009 = SYSCTRL2_RUN | HMUTE)
         assert_eq!(writes[2], [REG_SYSCTRL2, 0x00, 0x09]);
-        // I2SCTRL base 0x3CC0 | 16 kHz nibble 0x04 = 0x3CC4
-        assert_eq!(writes[3], [REG_I2SCTRL, 0x3C, 0xC4]);
+        // I2SCTRL base 0x3CC0 | 16 kHz index 0x03 = 0x3CC3 (esp-adf table)
+        assert_eq!(writes[3], [REG_I2SCTRL, 0x3C, 0xC3]);
         // HAGCCFG4 default
         assert_eq!(writes[4], [REG_HAGCCFG4, 0x30, 0x64]);
         // BSTCTRL2 boost-off
@@ -469,8 +479,8 @@ mod tests {
         block_on(amp.set_sample_rate(SampleRate::Hz48000)).unwrap();
         let writes = amp.bus.writes.borrow();
         assert_eq!(writes.len(), 1);
-        // I2SCTRL base 0x3CC0 | 48 kHz nibble 0x09 = 0x3CC9.
-        assert_eq!(writes[0], [REG_I2SCTRL, 0x3C, 0xC9]);
+        // I2SCTRL base 0x3CC0 | 48 kHz index 0x08 = 0x3CC8 (esp-adf table).
+        assert_eq!(writes[0], [REG_I2SCTRL, 0x3C, 0xC8]);
     }
 
     #[test]
