@@ -60,11 +60,12 @@ use esp_hal::time::Rate;
 /// Public so the LCD bring-up and the SD priming path reuse the exact
 /// same value instead of hand-synced literals.
 ///
-/// Trial: 80 MHz LCD SCK. Previous validated value was 40 MHz
-/// (`Rate::from_mhz(40)`); if the ILI9342C panel shows corrupted
-/// pixels or the SD card fails to init on the shared bus, revert this
-/// single constant.
-pub const LCD_SCK_HZ: u32 = 80_000_000;
+/// 40 MHz is the validated value for the ILI9342C panel on this kit.
+/// An 80 MHz trial was reverted after on-device visual inspection
+/// showed no display output — the panel does not sample reliably at
+/// that SCK. A single constant covers LCD bring-up, SD-restore and
+/// storage paths; do not raise it without pixel-level re-verification.
+pub const LCD_SCK_HZ: u32 = 40_000_000;
 
 /// SD-card SCK rate during init (CMD0 / CMD8 / ACMD41 / CMD58
 /// negotiation). The SD spec mandates ≤ 400 kHz before the card
