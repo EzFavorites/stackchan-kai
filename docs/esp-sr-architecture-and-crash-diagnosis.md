@@ -810,3 +810,17 @@ tmux kill-session -t scfmr
 **验证**：`verify-perf` PASS 0 warning；不变量全过（wake lagged=0、0 PANIC、read_pose 零超时、watchdog 静默）；boot complete 2.2 s。
 
 **环境备注**：USB 重枚举后端口变为 `/dev/cu.usbmodem1101`，`justfile` 的 `PORT` 仍硬编码 `/dev/cu.usbmodem1401`——端口漂移时需临时手动 espflash（`--port /dev/cu.usbmodem1101`）或改 justfile。另：遗留的 espflash monitor 进程会占住端口报 `Device or resource busy`，先 `kill` 再烧。
+
+### 15.11 表情分层：元素级差分重绘（2026-12-21 18:30–18:50）
+
+**问题**：`Face::draw` 每次全脸重绘——即使 lip-sync 只有嘴在动，眼睛/腮红/脸部背景清除全部重执行（draw 3.4–4.4 ms + union blit 8.6–10.6 ms/帧）。
+
+**方案**（`a0cdf00`）：
+- `Face::diff(prev)` 把可见元素分为两组：`base`（双眼+腮红，含渲染相关 style 字段）与 `mouth`（嘴+mouth_curve）；palette/geometry/任一 overlay 变化或无渲染相关变化时返回 `None` → 回退全量重绘。非视觉字段（blink_rate_scale/breath_depth_scale）不参与分组。
+- `Face::draw_diff` 对变化组做「前一帧∪当前帧 bounds 一次 fill_solid 擦除 + 组内元素重绘」；被擦除区域波及的未变化元素一并重绘。bounds 辅助函数与 draw 路径共享同一套几何数学（弧线/椭圆/横线/腮红逐一对齐），保守 pad 3 px。
+- `Framebuffer::consume_dirty()`：diff 路径不调用 `clear`，需丢弃上一帧脏带（不重涂）；擦除/重绘 fill 自行标记，blit 只推真实触碰的 span（不再做 last∪current union）。
+- 正确性保证：stackchan-sim golden 像素级测试——lip-sync 开合扫描、blink 权重扫描、curve/scale/blush 变化、bail 回退场景，全部断言 diff 路径与全量路径逐像素一致。
+
+**实测**（idle lip-sync）：draw 3.4–4.4 → **1.8 ms**，blit 8.6–10.6 → **3.3 ms**（bands 4→1、bytes 21.9→6.8 KB、txn 31→14）；完全静止的秒窗 blit_n=0（零开销）。verify-perf PASS 0 warning，不变量全过。
+
+**备注**：呼吸/眨眼同帧发生时 diff 覆盖 base+mouth 两组，区域变大但仍小于全脸；观察到的周期性 7-band blit（~50 KB）是 overlay/桶变化回退全量路径，非回归。
