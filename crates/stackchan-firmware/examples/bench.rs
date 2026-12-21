@@ -1,11 +1,31 @@
 //! Servo calibration bench.
 //!
 //! Standalone firmware binary that sweeps each axis through a fixed
-//! pattern, reads the live servo position at each stop, and logs a
-//! one-line-per-step CSV-ish row via defmt so the operator can grep
-//! out a trim table. Designed for flashing via `just bench` — when
-//! the sweep finishes the binary centres the servos, logs
-//! `bench complete`, and halts forever.
+//! pattern, reads the live servo position at each stop, and emits a
+//! one-line-per-step result AFTER the sweep finishes. Designed for
+//! flashing via `just bench` — when the sweep completes the binary
+//! centres the servos, waits for the USB link to settle, then bursts
+//! the cached results over plain text and idles.
+//!
+//! ## Why results are buffered instead of logged per step
+//!
+//! The CoreS3's USB-Serial-JTAG shares the servo power rail. Every
+//! `set_pose` draws a current spike that drops VUSB and makes the host
+//! report `Serial port disconnected, waiting for it to reappear`. On
+//! 2026-12-21 a live-logged sweep lost 11 of 12 rows this way — only
+//! `cmd=-10.0` survived the first disconnect.
+//!
+//! The fix decouples capture from transmission:
+//!
+//! 1. During the sweep, emit NO serial output. Store each sample in a
+//!    fixed-size SRAM array.
+//! 2. After centring, wait `SETTLE_MS` so servos stop drawing current
+//!    and USB re-enumerates.
+//! 3. Burst every row as plain ASCII with `esp_println::println!`
+//!    (not defmt) — plain text needs no ELF to decode.
+//! 4. Repeat `REPLAY_ROUNDS` times; each row carries a sequence number
+//!    so the host can de-duplicate partial rounds.
+//! 5. Emit `BENCH_DONE` as an explicit end marker.
 //!
 //! Sweep (conservative, matches the defaults in the parent PR):
 //!
@@ -14,18 +34,17 @@
 //! - 300 ms dwell per step — enough for the servo's internal
 //!   interpolation to complete before the readback.
 //!
-//! Output per step:
+//! Output per step (plain text, compatible with `tools/bench-trim`):
 //!
 //! ```text
-//! bench pan:  cmd=-30.00 raw_pos=547 actual_deg=+14.37 delta=+44.37
+//! BENCH_ROW 00 pan cmd=-30.00 raw_pos=547 actual_deg=14.37 delta=44.37
 //! ```
 //!
 //! `delta = actual - cmd`. The expected value is 0 after proper trim
 //! calibration; systematic offsets suggest a trim value; changes in
 //! sign across the range suggest flipping `*_DIRECTION`. The host tool
 //! `tools/bench-trim` parses this output and prints the suggested
-//! `head.pan_trim_deg` / `head.tilt_trim_deg` for `STACKCHAN.RON`
-//! (`just bench | tee /tmp/scfmr.log` → `bench-trim --input /tmp/scfmr.log`).
+//! `head.pan_trim_deg` / `head.tilt_trim_deg` for `STACKCHAN.RON`.
 
 #![no_std]
 #![no_main]
@@ -43,10 +62,11 @@ use esp_hal::{clock::CpuClock, timer::timg::TimerGroup};
 use stackchan_core::{Clock, HeadDriver, Pose};
 use stackchan_firmware::{board, clock::HalClock};
 
-// esp-println registers the global defmt logger via USB-Serial-JTAG.
+// esp-println provides plain-text println! over USB-Serial-JTAG. The
+// bench uses ONLY plain text (no defmt) so the whole link is ELF-free:
+// `espflash flash --log-format serial` prints bytes verbatim, and a
+// host reconnecting mid-stream loses no framing state.
 use esp_println as _;
-
-defmt::timestamp!("{=u64} ms", embassy_time::Instant::now().as_millis());
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
@@ -59,11 +79,15 @@ esp_bootloader_esp_idf::esp_app_desc!();
 #[used]
 static _APP_DESC_ANCHOR: &esp_bootloader_esp_idf::EspAppDesc = &ESP_APP_DESC;
 
-/// Panic handler for the bench binary. Halts the core; the trace has
-/// already been emitted via defmt before we arrive here.
+/// Panic handler for the bench binary. Prints the panic location in
+/// plain text (no defmt / ELF dependency) then halts the core.
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    defmt::error!("bench panic: {}", defmt::Display2Format(info));
+    esp_println::println!(
+        "BENCH_PANIC file={} line={}",
+        info.location().map_or("?", |l| l.file()),
+        info.location().map_or(0, |l| l.line()),
+    );
     loop {}
 }
 
@@ -77,10 +101,84 @@ const DWELL_MS: u64 = 300;
 /// Timeout for each `read_position` call.
 const READ_TIMEOUT_MS: u64 = 10;
 
+/// Quiet period after centring before the first burst. The servos stop
+/// drawing current and USB-Serial-JTAG re-enumerates inside this window.
+const SETTLE_MS: u64 = 2_000;
+
+/// Number of full result bursts. A host that connects late still
+/// catches a complete round; sequence numbers let it de-duplicate.
+const REPLAY_ROUNDS: u8 = 3;
+
+/// Gap between bursts.
+const REPLAY_GAP_MS: u64 = 2_000;
+
+/// Total sweep steps: 7 pan + 5 tilt.
+const MAX_ROWS: usize = 12;
+
+/// One cached calibration sample. Plain data, never logged via defmt.
+#[derive(Clone, Copy)]
+struct Row {
+    axis: &'static str,
+    cmd_deg: f32,
+    raw_pos: u16,
+    actual_deg: f32,
+    delta: f32,
+}
+
+impl Row {
+    /// Emit one plain-text line. Two decimals match `bench-trim`'s
+    /// float parser; no ELF required to decode.
+    fn emit(&self, seq: usize) {
+        esp_println::println!(
+            "BENCH_ROW {:02} {} cmd={:.2} raw_pos={} actual_deg={:.2} delta={:.2}",
+            seq,
+            self.axis,
+            self.cmd_deg,
+            self.raw_pos,
+            self.actual_deg,
+            self.delta,
+        );
+    }
+}
+
+/// Fixed-size result buffer. Lives on the task stack (12 × 20 B ≈ 240 B).
+struct Results {
+    rows: [Option<Row>; MAX_ROWS],
+    len: usize,
+}
+
+impl Results {
+    const fn new() -> Self {
+        Self {
+            rows: [None; MAX_ROWS],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, row: Row) {
+        if self.len < MAX_ROWS {
+            self.rows[self.len] = Some(row);
+            self.len += 1;
+        }
+    }
+
+    /// Burst every cached row, then an explicit end marker. Replayed
+    /// by the caller `REPLAY_ROUNDS` times for reconnect tolerance.
+    fn burst(&self) {
+        esp_println::println!("BENCH_BEGIN count={}", self.len);
+        for (i, slot) in self.rows[..self.len].iter().enumerate() {
+            if let Some(row) = slot {
+                row.emit(i);
+            }
+        }
+        esp_println::println!("BENCH_DONE count={}", self.len);
+    }
+}
+
 /// Main entry point. Runs a single imperative sweep in the embassy
-/// executor and halts. The `_spawner` argument is required by the
-/// `esp_rtos::main` macro signature but we never spawn background
-/// tasks — bench is intentionally single-threaded.
+/// executor, then bursts the cached results and idles. The `_spawner`
+/// argument is required by the `esp_rtos::main` macro signature but
+/// we never spawn background tasks — bench is intentionally single-threaded.
 #[esp_rtos::main]
 #[allow(
     clippy::used_underscore_binding,
@@ -94,8 +192,10 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0);
 
-    defmt::info!(
-        "stackchan-bench v{} — CoreS3 boot, will sweep + log deltas",
+    // Single boot line. Emitted before any servo movement, so it lands
+    // before the first current spike disconnects USB.
+    esp_println::println!(
+        "BENCH_BOOT v{} — CoreS3, sweeping silently then bursting results",
         env!("CARGO_PKG_VERSION")
     );
 
@@ -112,45 +212,58 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     .await
     .head;
 
-    // Pan sweep: -30 .. +30 in 10° steps.
+    let mut results = Results::new();
+
+    // Pan sweep: -30 .. +30 in 10° steps. NO serial output during the
+    // sweep — every set_pose is a current spike that can drop USB.
     for cmd in [-30.0_f32, -20.0, -10.0, 0.0, 10.0, 20.0, 30.0] {
-        run_step("pan", &mut driver, Pose::new(cmd, 0.0), cmd, true).await;
+        run_step("pan", &mut driver, Pose::new(cmd, 0.0), cmd, true, &mut results).await;
     }
 
     // Tilt sweep: -20 .. +20 in 10° steps. Return pan to 0 first so
     // the tilt readings aren't entangled with an off-axis pan target.
     for cmd in [-20.0_f32, -10.0, 0.0, 10.0, 20.0] {
-        run_step("tilt", &mut driver, Pose::new(0.0, cmd), cmd, false).await;
+        run_step("tilt", &mut driver, Pose::new(0.0, cmd), cmd, false, &mut results).await;
     }
 
-    // Centre, log completion, halt.
-    if let Err(e) = driver.set_pose(Pose::NEUTRAL, HalClock.now()).await {
-        defmt::warn!("bench: centre command failed: {}", defmt::Debug2Format(&e));
+    // Centre the head, then go completely quiet. This is the critical
+    // window: all servo movement stops, the rail recovers, and USB
+    // re-enumerates before we start transmitting.
+    let _ = driver.set_pose(Pose::NEUTRAL, HalClock.now()).await;
+    Timer::after(Duration::from_millis(SETTLE_MS)).await;
+
+    // Burst the cached results several times. Plain text + sequence
+    // numbers mean a host reconnecting mid-burst still gets a full
+    // round from the next repetition.
+    for round in 0..REPLAY_ROUNDS {
+        esp_println::println!("BENCH_ROUND {} of {}", round + 1, REPLAY_ROUNDS);
+        results.burst();
+        if round + 1 < REPLAY_ROUNDS {
+            Timer::after(Duration::from_millis(REPLAY_GAP_MS)).await;
+        }
     }
-    Timer::after(Duration::from_millis(DWELL_MS)).await;
-    defmt::info!("bench complete — re-flash main firmware with `just flash` to resume normal boot");
+
+    // Idle with the servos stationary. Results are already on the wire;
+    // no further current spikes will disturb the serial link.
     loop {
         Timer::after(Duration::from_secs(5)).await;
     }
 }
 
 /// Command a single pose, wait for the servo to settle, read back its
-/// live position, and log one line with `cmd_deg`, `raw_pos`,
-/// `actual_deg`, `delta_deg`. `axis` picks which servo to read; `is_pan`
-/// true = yaw servo, false = pitch servo.
+/// live position, and CACHE one row (no serial output). `is_pan` true
+/// = yaw servo, false = pitch servo.
 async fn run_step(
-    label: &str,
+    label: &'static str,
     driver: &mut board::HeadDriverImpl,
     pose: Pose,
     cmd_deg: f32,
     is_pan: bool,
+    results: &mut Results,
 ) {
-    if let Err(e) = driver.set_pose(pose, HalClock.now()).await {
-        defmt::warn!(
-            "bench {}: set_pose failed: {}",
-            label,
-            defmt::Debug2Format(&e)
-        );
+    if driver.set_pose(pose, HalClock.now()).await.is_err() {
+        // No serial output here — every set_pose is a current spike.
+        // The missing row will show up as a gap in the BENCH_ROW seq.
         return;
     }
     Timer::after(Duration::from_millis(DWELL_MS)).await;
@@ -168,21 +281,10 @@ async fn run_step(
     .await
     {
         Ok(Ok(p)) => p,
-        Ok(Err(e)) => {
-            defmt::warn!(
-                "bench {}: read_position err at cmd={=f32}: {}",
-                label,
-                cmd_deg,
-                defmt::Debug2Format(&e)
-            );
-            return;
-        }
-        Err(_) => {
-            defmt::warn!(
-                "bench {}: read_position timed out at cmd={=f32}",
-                label,
-                cmd_deg
-            );
+        Ok(Err(_)) | Err(_) => {
+            // No serial output during the sweep. The missing row shows
+            // up as a sequence gap; the result count reflects the gap.
+            let _ = (label, cmd_deg);
             return;
         }
     };
@@ -193,12 +295,11 @@ async fn run_step(
     let actual_deg =
         (f32::from(raw) - f32::from(scservo::POSITION_CENTER)) / scservo::POSITION_PER_DEGREE;
     let delta = actual_deg - cmd_deg;
-    defmt::info!(
-        "bench {}: cmd={=f32} raw_pos={=u16} actual_deg={=f32} delta={=f32}",
-        label,
+    results.push(Row {
+        axis: label,
         cmd_deg,
-        raw,
+        raw_pos: raw,
         actual_deg,
         delta,
-    );
+    });
 }

@@ -259,11 +259,16 @@ _ota-key-check KEY:
 example_elf_dir := "target/xtensa-esp32s3-none-elf/release/examples"
 
 # Calibration bench: flashes the sweep-and-print example + streams its
-# defmt output. The bench binary halts after one full sweep; re-flash
-# the main firmware with `just flash` or `just fmr` when done.
+# PLAIN TEXT output (`--log-format serial`, no ELF/defmt decoding). The
+# bench sweeps silently, centres, then bursts BENCH_ROW lines 3 times
+# so a USB reconnect cannot lose the results. Capture with:
+#   just bench 2>&1 | tee /tmp/scfmr-bench.log
+# then `uv run --project tools/bench-trim bench-trim --input /tmp/scfmr-bench.log`.
+# The bench idles after the burst; re-flash the main firmware with
+# `just flash` or `just fmr` when done.
 bench:
     cd crates/stackchan-firmware && cargo +esp build --release --example bench
-    {{_serial_prefix}}espflash flash {{_flash_layout}} --monitor --log-format defmt --port {{PORT}} {{example_elf_dir}}/bench{{_serial_suffix}}
+    {{_serial_prefix}}espflash flash {{_flash_layout}} --monitor --log-format serial --port {{PORT}} {{example_elf_dir}}/bench{{_serial_suffix}}
 
 # Magnetometer bench: streams trim-compensated BMM150 readings at 5 Hz.
 # Look for total field magnitude `sqrt(|B|²)` in the 25-65 µT range

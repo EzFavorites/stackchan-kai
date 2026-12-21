@@ -58,3 +58,57 @@ def test_integer_cmd_format_tolerated() -> None:
     assert len(result.steps) == 1
     assert result.steps[0].cmd_deg == -30.0
     assert result.steps[0].delta_deg == 0.0
+
+
+# Current plain-text burst format. Three replay rounds share the same
+# sequence numbers; the parser must collapse them to one set of steps.
+PLAIN_CAPTURE = """\
+stackchan-bench v0.116.1 — CoreS3 boot, sweeping silently then bursting results
+BENCH_ROUND 1 of 3
+BENCH_BEGIN count=2
+BENCH_ROW 00 pan cmd=-30.00 raw_pos=547 actual_deg=14.37 delta=44.37
+BENCH_ROW 01 tilt cmd=20.00 raw_pos=683 actual_deg=64.10 delta=44.10
+BENCH_DONE count=2
+BENCH_ROUND 2 of 3
+BENCH_BEGIN count=2
+BENCH_ROW 00 pan cmd=-30.00 raw_pos=547 actual_deg=14.37 delta=44.37
+BENCH_ROW 01 tilt cmd=20.00 raw_pos=683 actual_deg=64.10 delta=44.10
+BENCH_DONE count=2
+"""
+
+
+def test_plain_format_parses() -> None:
+    result = parse_bench_lines(PLAIN_CAPTURE.splitlines())
+    assert len(result.steps) == 2
+    assert result.steps[0].axis == "pan"
+    assert result.steps[0].cmd_deg == -30.0
+    assert result.steps[0].raw_pos == 547
+    assert result.steps[0].actual_deg == 14.37
+    assert result.steps[0].delta_deg == 44.37
+    assert result.steps[1].axis == "tilt"
+
+
+def test_replay_rounds_deduplicated() -> None:
+    result = parse_bench_lines(PLAIN_CAPTURE.splitlines())
+    assert result.replays == 2
+    assert len(result.steps) == 2
+
+
+def test_banners_ignored() -> None:
+    result = parse_bench_lines(
+        ["BENCH_ROUND 1 of 3", "BENCH_BEGIN count=0", "BENCH_DONE count=0"]
+    )
+    assert result.steps == []
+    assert result.dropped == 0
+    assert result.unparsed == 0
+
+
+def test_mixed_legacy_and_plain_formats() -> None:
+    lines = [
+        "bench pan: cmd=-30.00 raw_pos=410 actual_deg=-29.91 delta=0.09",
+        "BENCH_ROW 01 tilt cmd=20.00 raw_pos=683 actual_deg=64.10 delta=44.10",
+    ]
+    result = parse_bench_lines(lines)
+    assert len(result.steps) == 2
+    assert result.steps[0].axis == "pan"
+    assert result.steps[1].axis == "tilt"

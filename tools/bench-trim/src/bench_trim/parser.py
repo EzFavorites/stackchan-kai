@@ -1,19 +1,27 @@
-"""Parser for the servo calibration bench's defmt output.
+"""Parser for the servo calibration bench output.
 
-The ``just bench`` firmware (``crates/stackchan-firmware/examples/bench.rs``)
-emits one row per sweep step:
+Two wire formats are supported so old captures stay parseable:
 
-```text
-bench pan: cmd=-30.00 raw_pos=547 actual_deg=+14.37 delta=+44.37
-```
+1. Legacy defmt rows (emitted live during the sweep, 2026-12-21 and
+   earlier) — one row per step, prefixed with a defmt timestamp:
 
-defmt prefixes each line with a timestamp (``1234 ms ``) and/or a level
-token. The parser locates the ``bench <axis>:`` marker anywhere in the
-line and pulls the four ``key=value`` fields by name, so it tolerates the
-prefix and any field-format quirks (``-30`` vs ``-30.00``). Warn/error
-rows the bench emits on a failed or timed-out readback are counted as
-dropped steps rather than parsed; the ``bench complete`` banner and the
-version line are ignored.
+   ```text
+   bench pan: cmd=-30.00 raw_pos=547 actual_deg=+14.37 delta=+44.37
+   ```
+
+2. Current plain-text rows (buffered during the sweep, burst after
+   centring, three replay rounds) — sequenced for de-duplication:
+
+   ```text
+   BENCH_ROW 00 pan cmd=-30.00 raw_pos=547 actual_deg=14.37 delta=44.37
+   ```
+
+The parser locates the axis marker anywhere in the line and pulls the
+four ``key=value`` fields by name, so it tolerates prefixes and field
+format quirks (``-30`` vs ``-30.00``, ``+14.37`` vs ``14.37``). Repeated
+``BENCH_ROW`` sequence numbers collapse to one step, so replay rounds
+never double-count. Warn/error rows are counted as dropped steps;
+``BENCH_BEGIN`` / ``BENCH_DONE`` / ``BENCH_ROUND`` banners are ignored.
 """
 
 from __future__ import annotations
@@ -22,13 +30,23 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
-# A bench step line, located anywhere in the (possibly prefixed) row.
-_STEP_RE = re.compile(
-    r"bench\s+(?P<axis>pan|tilt):\s+"
+# Shared field pattern for the four readings.
+_FIELDS = (
     r"cmd=(?P<cmd>[-+]?\d+(?:\.\d+)?)\s+"
     r"raw_pos=(?P<raw>\d+)\s+"
     r"actual_deg=(?P<actual>[-+]?\d+(?:\.\d+)?)\s+"
     r"delta=(?P<delta>[-+]?\d+(?:\.\d+)?)"
+)
+
+# Legacy defmt step line, located anywhere in the row.
+_LEGACY_STEP_RE = re.compile(
+    r"bench\s+(?P<axis>pan|tilt):\s+" + _FIELDS
+)
+
+# Current plain-text step line with sequence number.
+_PLAIN_STEP_RE = re.compile(
+    r"BENCH_ROW\s+(?P<seq>\d{2})\s+"
+    r"(?P<axis>pan|tilt)\s+" + _FIELDS
 )
 
 # A bench row tagged with an axis but carrying a failure marker instead
@@ -63,6 +81,7 @@ class ParseResult:
     steps: list[BenchStep] = field(default_factory=list)
     dropped: int = 0
     unparsed: int = 0
+    replays: int = 0
 
 
 def parse_bench_lines(lines: Iterable[str]) -> ParseResult:
@@ -71,11 +90,25 @@ def parse_bench_lines(lines: Iterable[str]) -> ParseResult:
     Tolerant by design: a malformed but bench-tagged row is counted as
     ``unparsed`` rather than raising, so a truncated or noisy capture
     still yields a usable suggestion from the rows that did parse.
+
+    Plain-text rows are de-duplicated by sequence number (``replays``
+    counts the duplicates), so the three replay rounds collapse to a
+    single set of steps.
     """
     result = ParseResult()
+    seen_seq: set[int] = set()
     for line in lines:
-        m = _STEP_RE.search(line)
+        m = _PLAIN_STEP_RE.search(line)
+        if m is None:
+            m = _LEGACY_STEP_RE.search(line)
         if m is not None:
+            seq = m.groupdict().get("seq")
+            if seq is not None:
+                seq_int = int(seq)
+                if seq_int in seen_seq:
+                    result.replays += 1
+                    continue
+                seen_seq.add(seq_int)
             result.steps.append(
                 BenchStep(
                     axis=m.group("axis"),
