@@ -743,3 +743,35 @@ tmux kill-session -t scfmr
   - 回归重点：toast/passkey 叠加层出现与消失、palette 背景切换、camera↔avatar 切换、blit 失败后的整帧恢复均不得有残影/闪烁；`clear` 回填 20 行整带 x 范围需保持背景幂等。
 - **门禁**：`cargo test -p stackchan-core bands` 6 passed；`cargo test --workspace --exclude stackchan-firmware --all-features` 65 个 test result ok；`cargo +esp clippy --release -- -D warnings` 通过（仅既有 `unknown_lints: clippy::assert_is_empty` 警告）；`just build-firmware` 成功；改动文件 `rustfmt --edition 2024 --check` 干净；`check-perf.sh` 用含新字段的合成日志验证仍 PASS。
 - **明日上板验证（r13，USB 恢复后）**：在 danio 工作树执行 `SCFMR_LOG=/tmp/scfmr-r13.log just fmr-agent` soak ≥100 s；`just verify-boot`、`just verify-perf`；读取 `render: perf` 新字段并核对 `blit_bytes_avg/5 ≈ blit_spi_us_avg`、`blit_active_us_avg − blit_spi_us_avg`、`blit_yield_us_avg` 与 `blit_bands_avg`；对比 r12↔r13 的 `blit_us_avg`/`loop_ms_avg`/`imu: perf`/`head`/`wake-word wait_max_us`；目视回归所有叠加层与模式切换。
+
+### 15.8 上板验证：r11–r13（2026-12-21 08:25–08:45，相机禁用条件下）
+
+**背景**：USB 恢复后 r11 首次上板（`8752b50`），运行到 42 s 时 USB-Serial-JTAG 断连、输出停止（无 PANIC）；断电重插后 GC0308 芯片 ID 由 `0x9B` 变为 `0xF5`（`BadChipId(245)`，相机 disabled）。对照显示相机 disabled 时 r11 连续 116 s + 204 s 稳定，故按“先放摄像头”决定，在 camera-disabled 条件下验证 r11→r12→r13 的非相机路径。
+
+**r11（`8752b50`）camera-off soak 204 s（`/tmp/scfmr-recover.log`）**
+- 启动：`boot-nod` 1115→1628 ms；`camera: GC0308 init failed ("BadChipId(245)"); camera disabled` @ 2253 ms；无 PANIC、无 watchdog、无 USB 断连。
+- 稳态：`render: perf` loop 34–36 ms、blit 22–26 ms、draw 6–14 ms；`imu: perf` period 9–10 ms、read 1.6–1.9 ms；`wake-word` detect_avg 11–12.5 ms、max 20.8 ms；`head: cmd=(0.0, 0.0) actual=(-0.88, 2.61)`。
+- 结论：`sensor_hub` 合并重构无回归（相机/追踪路径未验证）。
+
+**r12（`2cf6988`）camera-off soak 98 s（`/tmp/scfmr-r12.log`）**
+- `wake-word: consuming audio ... gated=0` 字段出现，门控计数已接入；但 WiFi `IPv4: DOWN`（DHCP 未拿到租约），HTTP `/sleep` 不可达，睡眠/播报门控分支未触发；`camera: sleep/wake — capture parked/resuming` 也因相机 disabled 未触发。
+- check-perf 初跑 3 项 FAIL 均为阈值/口径问题（见下），校准后 PASS。
+
+**r13（`47245e1`）camera-off soak 531 s（`/tmp/scfmr-r13-final.log`）**
+- 首帧：3.83 s 窗口 blit 70 124 µs（active 41 073 + spi 24 050 + yield 28 807，bytes 91 380）——旧“68 ms”的来源：首帧整屏 + 带间让出。
+- 稳态（20–460 s，163 个有 blit 的窗口）：blit p50 **13.2 ms**（r12 22.05 ms，−40%），p95 18.8 ms，p99 30.9 ms，max 34.7 ms；draw p50 **3.69 ms**（r12 6.57 ms）；loop p50 32 ms（r12 34 ms）。
+- 典型分解（t=116 s 窗口）：blit 12.7 ms = active 8.0 + yield 4.5；active 内含 spi 4.2 ms；active−spi ≈ 3.8 ms（像素迭代/打包 + 窗口命令）；spi 4.2 ms / 15.4 KB = 0.27 µs/B（40 MHz 理论 0.2 µs/B，约 75% 效率）；bands 3–4，bytes 15–30 KB。
+- 判读：per-band 脏带把稳态 blit 从 ~22 ms 降到 ~13 ms；剩余成本三块接近：SPI 传输 ~4–6 ms、非总线打包 ~3.5 ms、带间让出 ~3–5 ms。80 MHz SPI 预计再省 ~2–3 ms；让出策略（累计超阈值才让）可再省 ~2–4 ms。
+
+**长跑异常（r13，469.7 s 起）**
+- 469.7 s 起每个 30 帧窗口 blit_n 跳到 12–28，bands 7，blit 22–34 ms，**draw 30–76 ms/帧**，loop 63–111 ms；随后 `imu: perf` period 21 ms、`head: read_pose timed out after 30 ms`（447.7 s）、watchdog 告警 4 条（482 s imu 286/300、head 149/150；502 s imu 299/300；512 s imu 260/300、head 142/150）。
+- 其间无 wake/sleep/touch/HTTP 事件日志；无 PANIC，未死机，531 s 时主动终止监视。
+- 另有零散错误：`read_pose` MalformedResponse @132.3 s、ChecksumMismatch @237.0 s；`imu read_max` 偶发 45–70 ms（r11 54.6 ms，r13 48.8/70.2 ms）。
+- 待查：469.7 s 的 draw 跳升来源（疑为某动画/表情/装饰器进入逐帧重绘；soliloquy 气泡 TTL 仅 4 s 不符，也可能是环境光触发的表情切换）；以及 45–70 ms 单次读延迟是否由 defmt/USB-Serial-JTAG 背压导致。
+
+**check-perf 校准（`a597a2c`）**
+- 根因：原阈值按 r9 前数据拍定（draw 20 ms、blit 70 ms、loop 120 ms、wait 60 ms、imu read 4 ms）且未跳过启动预热窗口；r11–r13 实测稳态 wait_max 157–175 ms（音频发布节奏）、imu read_max p50 4.6 ms / p95 14 ms / 偶发 70 ms、draw 偶发 46 ms、blit p99 31 ms，导致稳态日志误报 3–5 项。
+- 修订：新增 `WARMUP_MS`（默认 20 000 ms，按行首 defmt 时间戳跳过 probe 窗口，不变量仍全量扫描）；阈值改为 wait 250 ms、draw 60 ms、blit 50 ms、loop 60 ms、imu read 80 ms；`--help` 行范围修正。
+- 自测：r11/r12 camera-off 日志 PASS；负例（预热后 draw=999999 → FAIL；预热内 → 跳过）符合预期；r13 531 s 日志因真实 watchdog/read_pose 事件 FAIL（门禁捕获到后段退化）。
+
+**构建副作用**：`just fmr` 里 `cd web && npm install` 在 npm 10.9.9 下会删除 `web/package-lock.json` 中的 `libc` 字段（30 行），每次烧录后需 `git checkout -- web/package-lock.json` 或改用 `npm ci`。
