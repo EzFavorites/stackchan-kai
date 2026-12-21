@@ -32,6 +32,8 @@
 #
 # Thresholds are calibrated against r11–r13 camera-off soaks (2026-12-21):
 #   wake wait_max_us steady p50≈168 ms / max≈175 ms (audio publish cadence)
+#   gated windows (sleep/TX) are excluded from wait_max: their chunk waits
+#   run to the ~254 ms gate timeout by design
 #   render blit p50 22.1→13.2 ms, p99≈31 ms, max≈35 ms; draw p95≈15–19 ms, max≈46 ms
 #   imu read_max steady p50≈4.6 ms, p95≈14 ms; rare 45–70 ms single-read
 #   stalls appear on every long run (defmt/USB-serial-JTAG backpressure)
@@ -148,8 +150,15 @@ else
         [ "${msgs:-0}" -le 5 ] && continue
         n_total=$((n_total + 1))
         [ "$detect" -gt "$max_detect" ] && max_detect=$detect
-        [ "$wait_max" -gt "$max_wait" ] && max_wait=$wait_max
+        # Gated windows (operator sleep / TX playback) deliberately skip
+        # detection and call `framer.reset()` on each frame. chunk waits
+        # then run to the gate's timeout (~254 ms) instead of the audio
+        # publish cadence (~168 ms), so counting them in the steady-state
+        # wait_max would flag a false regression. The gated windows still
+        # count toward `n_total` and are excluded from the msgs/chunks
+        # invariants below; apply the same exclusion here.
         if [ "$gated" -eq 0 ]; then
+            [ "$wait_max" -gt "$max_wait" ] && max_wait=$wait_max
             ungated=$((ungated + 1))
             if [ "$msgs" -lt "$MIN_WAKE_MSGS" ]; then bad_msgs=$((bad_msgs + 1)); fi
             if [ "$chunks" -lt "$MIN_WAKE_CHUNKS" ]; then bad_chunks=$((bad_chunks + 1)); fi

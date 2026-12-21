@@ -824,3 +824,17 @@ tmux kill-session -t scfmr
 **实测**（idle lip-sync）：draw 3.4–4.4 → **1.8 ms**，blit 8.6–10.6 → **3.3 ms**（bands 4→1、bytes 21.9→6.8 KB、txn 31→14）；完全静止的秒窗 blit_n=0（零开销）。verify-perf PASS 0 warning，不变量全过。
 
 **备注**：呼吸/眨眼同帧发生时 diff 覆盖 base+mouth 两组，区域变大但仍小于全脸；观察到的周期性 7-band blit（~50 KB）是 overlay/桶变化回退全量路径，非回归。
+
+### 15.12 r12 门控 + sleep 分支运行时验证；check-perf 门控窗口修正（2026-12-21 18:50–19:05）
+
+**网络恢复**：`wifi: DHCP lease acquired 192.168.1.11`；从 Mac 直连 `GET /state` 返回 200（此前 AP 隔离问题消失），HTTP 控制面恢复可用。
+
+**head_task sleep 分支**（`c363c69` 的运行时验证）：
+- `POST /sleep` → `sleep: state → sleeping` 后 18 ms 内 `head: sleep — servo torque released`；此后 ~20 s 内 `head: cmd=` / `head: status` 全部停发（1 Hz 轮询也跳过）。
+- `POST /wake` → `sleep: state → awake` 后 8 ms 内 `head: wake — servo torque re-enabled`，随后 cmd/status 恢复。验证通过。
+
+**r12 WakeNet 门控**：睡眠窗口内 `wake-word: consuming` 连续 4 个窗口 `gated=100`（100/100 帧），`chunks=0`、`detect_*=0`；唤醒后立即恢复 `gated=0`、`chunks=62`。门控生效且可逆。播报期（TX playback）门控子项未能验证：本机无 TTS 后端，`POST /speak` 走远程 TTS、不置位本地 `AUDIO_TX_PLAYING`。
+
+**check-perf 修正**（`scripts/check-perf.sh`）：门控窗口的 chunk 等待按设计走到 ~254 ms 超时（睡眠测试期间 `wait_max_us=254565`），而 250 ms 稳态阈值只按音频发布节奏（~168 ms）校准。脚本此前已把门控窗口排除在 msgs/chunks 不变量之外，但 `wait_max` 仍混算——现统一排除 `gated>0` 窗口的 wait_max。正例 PASS 0 warning；负例 `MAX_WAKE_WAIT_US=1000` 正确 FAIL（190582 > 1000）。
+
+**音频 DMA Late 澄清**：`RxCircularState` 补丁（`1f1f328`）后 `update()`/`pop()` 路径上已不可能返回 `Late`。历史 3933 次错误集中在 2.9–5.1 s 启动窗口（旧固件 PANIC 前），非稳态；当前 boot 226 s / 2700+ pop 全成功。此前"每 2 s 一次"是把限流日志（每 200 pop 一行）误读成稳态节奏。无需代码改动。
