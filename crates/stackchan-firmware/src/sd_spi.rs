@@ -47,13 +47,24 @@ use esp_hal::spi::Mode as SpiMode;
 use esp_hal::spi::master::{Config as SpiConfig, Spi};
 use esp_hal::time::Rate;
 
-/// LCD's SPI2 SCK rate, set at LCD bring-up in `main.rs`. Must match
-/// the `Rate::from_mhz(40)` in `crates/stackchan-firmware/src/main.rs`
-/// — we restore the bus to this rate at the end of every SD
-/// transaction so subsequent LCD `RefCellDevice` blits see the bus at
-/// the right speed. A mismatch here doesn't fail to compile; it just
-/// silently slows the LCD on every frame.
-const LCD_SCK_HZ: u32 = 40_000_000;
+/// LCD's SPI2 SCK rate, shared by the LCD bring-up in `main.rs` and
+/// this module's bus-restore paths.
+///
+/// This must match the LCD `SpiConfig` frequency in
+/// `crates/stackchan-firmware/src/main.rs` — we restore the bus to
+/// this rate at the end of every SD transaction so subsequent LCD
+/// `RefCellDevice` blits see the bus at the right speed. A mismatch
+/// here doesn't fail to compile; it just silently slows the LCD on
+/// every frame.
+///
+/// Public so the LCD bring-up and the SD priming path reuse the exact
+/// same value instead of hand-synced literals.
+///
+/// Trial: 80 MHz LCD SCK. Previous validated value was 40 MHz
+/// (`Rate::from_mhz(40)`); if the ILI9342C panel shows corrupted
+/// pixels or the SD card fails to init on the shared bus, revert this
+/// single constant.
+pub const LCD_SCK_HZ: u32 = 80_000_000;
 
 /// SD-card SCK rate during init (CMD0 / CMD8 / ACMD41 / CMD58
 /// negotiation). The SD spec mandates ≤ 400 kHz before the card

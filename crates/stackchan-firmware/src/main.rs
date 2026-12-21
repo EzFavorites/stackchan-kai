@@ -28,7 +28,7 @@ extern crate alloc;
 
 use stackchan_firmware::{
     ambient, audio, ble, board, body_touch, camera, clock, event_log, framebuffer, head, imu, ir,
-    leds, net, power, sleep, storage, toast, touch, tracking_trace, wallclock, watchdog,
+    leds, net, power, sd_spi, sleep, storage, toast, touch, tracking_trace, wallclock, watchdog,
 };
 
 use board::{HeadDriverImpl, SharedI2c};
@@ -1606,7 +1606,7 @@ async fn main(spawner: Spawner) -> ! {
     //   RST  = AW9523 P1_1 (handled above — mipidsi sees `NoResetPin`)
     //   BL   = AXP2101 BLDO1 (handled by `enable_lcd_rails`)
     let spi_cfg = SpiConfig::default()
-        .with_frequency(Rate::from_mhz(40))
+        .with_frequency(Rate::from_hz(sd_spi::LCD_SCK_HZ))
         .with_mode(SpiMode::_0);
     let spi_bus = match Spi::new(peripherals.SPI2, spi_cfg) {
         Ok(bus) => bus

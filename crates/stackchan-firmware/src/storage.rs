@@ -346,7 +346,7 @@ where
             <Spi<'static, Blocking> as SpiBus>::write(&mut spi, &[0xFFu8; 10])
                 .map_err(|_| StorageError::Spi)?;
             let lcd_cfg = SpiConfig::default()
-                .with_frequency(Rate::from_mhz(40))
+                .with_frequency(Rate::from_hz(crate::sd_spi::LCD_SCK_HZ))
                 .with_mode(SpiMode::_0);
             spi.apply_config(&lcd_cfg).map_err(|_| StorageError::Spi)?;
         }
