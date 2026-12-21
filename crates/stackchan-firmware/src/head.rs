@@ -387,6 +387,67 @@ impl<U: Read + Write> ScsHead<U> {
         let tilt_deg = Self::deg_for(tilt_pos, self.tilt_trim_deg, TILT_DIRECTION);
         Ok(Pose::new(pan_deg, tilt_deg))
     }
+
+    /// Read the health snapshot of both servos: supply voltage,
+    /// internal temperature, moving flag, and the raw SCS fault byte
+    /// from the register read. One bus round-trip per register — four
+    /// total per call — so the caller runs this at ~1 Hz with a
+    /// generous timeout rather than inside the 50 Hz command path.
+    ///
+    /// # Errors
+    /// Returns the transport error on the first failing read; the
+    /// caller typically logs + continues rather than treating this as
+    /// fatal.
+    pub async fn read_status(&mut self) -> Result<HeadStatus, scservo::Error<U::Error>> {
+        self.flush_rx().await;
+        let yaw = Self::read_servo_status(&mut self.bus, YAW_SERVO_ID).await?;
+        let pitch = Self::read_servo_status(&mut self.bus, PITCH_SERVO_ID).await?;
+        Ok(HeadStatus { yaw, pitch })
+    }
+
+    /// Voltage + temperature sit in adjacent SCS RAM registers
+    /// (0x3E/0x3F), so one 2-byte `read_memory` covers both and its
+    /// error byte doubles as the fault sample; `moving` (0x42) needs
+    /// its own round-trip.
+    async fn read_servo_status(
+        bus: &mut scservo::Scservo<U>,
+        id: u8,
+    ) -> Result<ServoStatus, scservo::Error<U::Error>> {
+        let mut volt_temp = [0u8; 2];
+        let fault = bus
+            .read_memory(id, scservo::ADDR_PRESENT_VOLTAGE, &mut volt_temp)
+            .await?;
+        let moving = bus.read_moving(id).await?;
+        Ok(ServoStatus {
+            voltage_decivolt: volt_temp[0],
+            temp_c: volt_temp[1],
+            moving,
+            fault,
+        })
+    }
+}
+
+/// One servo's health snapshot from the SCS status registers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServoStatus {
+    /// Supply voltage in decivolts (74 = 7.4 V) — SCS register 0x3E.
+    pub voltage_decivolt: u8,
+    /// Internal temperature in °C — SCS register 0x3F.
+    pub temp_c: u8,
+    /// True while the servo is executing a motion — SCS register 0x42.
+    pub moving: bool,
+    /// Raw SCS error byte returned alongside the voltage read (0 =
+    /// no fault; bit meanings per the SCS protocol manual).
+    pub fault: u8,
+}
+
+/// Health snapshot of both servos, from [`ScsHead::read_status`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeadStatus {
+    /// Yaw servo status.
+    pub yaw: ServoStatus,
+    /// Pitch servo status.
+    pub pitch: ServoStatus,
 }
 
 impl<U: Read + Write> HeadDriver for ScsHead<U> {

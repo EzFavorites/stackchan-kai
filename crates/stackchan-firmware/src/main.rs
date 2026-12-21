@@ -1341,6 +1341,12 @@ fn draw_passkey_overlay(fb: &mut Framebuffer, passkey: u32) {
 /// via [`head::HEAD_POSE_ACTUAL_SIGNAL`] for the render task to write
 /// onto `entity.motor.head_pose_actual` + logs a `cmd vs actual` line.
 ///
+/// Operator sleep ([`crate::sleep`]): on the awake→sleeping transition
+/// the task releases servo torque once and stops commanding pose
+/// entirely (render stops publishing while asleep anyway); on wake it
+/// re-enables torque and forces a pose rewrite. A failed transition
+/// command retries on the next tick.
+///
 /// UART write/read failures log at `warn` and continue: a transient
 /// bus glitch shouldn't blank the face or reboot the binary.
 #[embassy_executor::task]
@@ -1378,6 +1384,11 @@ async fn head_task(mut driver: HeadDriverImpl) {
     let mut last_written: Option<stackchan_core::Pose> = None;
     let mut last_pose_change_at = clock.now();
     let mut torque_released = false;
+    // True while the head is limp because the operator put the device
+    // to sleep. Distinct from `torque_released` (the idle-saver): the
+    // sleep drop happens once per sleep transition and the wake path
+    // always re-enables torque + forces a pose rewrite.
+    let mut sleep_torque_dropped = false;
     let mut offsets = head::HeadOffsets::default();
     let mut tick_count: u32 = 0;
     defmt::info!(
@@ -1401,6 +1412,49 @@ async fn head_task(mut driver: HeadDriverImpl) {
                 offsets.yaw_offset_deg,
                 offsets.tilt_offset_deg,
             );
+        }
+        let sleeping = sleep::is_sleeping();
+        if sleeping {
+            // Operator sleep: release torque once, then stop touching
+            // the bus until wake. The render task stops publishing
+            // poses while asleep, so `set_pose` would only fight the
+            // limp servos; the 1 Hz position poll is also skipped —
+            // the pose can't move with torque off.
+            if !sleep_torque_dropped {
+                match driver.set_torque(false).await {
+                    Ok(()) => {
+                        sleep_torque_dropped = true;
+                        torque_released = false;
+                        // Force a rewrite on wake even if the pose
+                        // didn't change while asleep.
+                        last_written = None;
+                        defmt::info!("head: sleep — servo torque released");
+                    }
+                    Err(e) => defmt::warn!(
+                        "head: sleep torque release failed: {} (will retry next tick)",
+                        defmt::Debug2Format(&e)
+                    ),
+                }
+            }
+            Timer::after(Duration::from_millis(HEAD_PERIOD_MS)).await;
+            continue;
+        }
+        if sleep_torque_dropped {
+            // Wake from operator sleep: restore torque, then fall
+            // through so the pending pose rewrite below runs this
+            // tick (`last_written` was cleared on the sleep edge). A
+            // failed re-enable logs and retries next tick; writing a
+            // goal to a limp servo in the meantime is harmless.
+            match driver.set_torque(true).await {
+                Ok(()) => {
+                    sleep_torque_dropped = false;
+                    defmt::info!("head: wake — servo torque re-enabled");
+                }
+                Err(e) => defmt::warn!(
+                    "head: wake torque re-enable failed: {} (will retry next tick)",
+                    defmt::Debug2Format(&e)
+                ),
+            }
         }
         let now = clock.now();
         let pose_changed = current.pan_deg.to_bits() != last_commanded.pan_deg.to_bits()
@@ -1484,6 +1538,34 @@ async fn head_task(mut driver: HeadDriverImpl) {
                 Err(_) => {
                     defmt::warn!("head: read_pose timed out after {=u64} ms", READ_TIMEOUT_MS);
                 }
+            }
+            // Health snapshot (voltage / temp / moving / fault) for
+            // both servos, same 1 Hz cadence as the position poll.
+            // Four bus round-trips per call; the doubled outer bound
+            // covers a servo that stops answering mid-sweep. A silent
+            // servo already trips the read_pose invariant above, so
+            // this warn string stays distinct from the perf gates.
+            match embassy_time::with_timeout(
+                Duration::from_millis(READ_TIMEOUT_MS * 2),
+                driver.read_status(),
+            )
+            .await
+            {
+                Ok(Ok(status)) => defmt::info!(
+                    "head: status yaw v={=u8} t={=u8} m={} f={=u8} | pitch v={=u8} t={=u8} m={} f={=u8}",
+                    status.yaw.voltage_decivolt,
+                    status.yaw.temp_c,
+                    status.yaw.moving,
+                    status.yaw.fault,
+                    status.pitch.voltage_decivolt,
+                    status.pitch.temp_c,
+                    status.pitch.moving,
+                    status.pitch.fault,
+                ),
+                Ok(Err(e)) => {
+                    defmt::warn!("head: status read failed: {}", defmt::Debug2Format(&e));
+                }
+                Err(_) => defmt::warn!("head: status sweep timed out"),
             }
         }
         Timer::after(Duration::from_millis(HEAD_PERIOD_MS)).await;
