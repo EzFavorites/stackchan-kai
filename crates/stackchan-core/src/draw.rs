@@ -32,8 +32,8 @@ use embedded_graphics::{
     mono_font::{MonoTextStyle, ascii::FONT_10X20},
     pixelcolor::{Rgb565, RgbColor},
     primitives::{
-        Circle, Ellipse, Line, Polyline, Primitive, PrimitiveStyle, PrimitiveStyleBuilder,
-        Rectangle, RoundedRectangle,
+        Circle, Ellipse, Line, Primitive, PrimitiveStyle, PrimitiveStyleBuilder, Rectangle,
+        RoundedRectangle,
     },
     text::{Alignment, Baseline, Text, TextStyleBuilder},
 };
@@ -92,12 +92,6 @@ const EYE_CORNER_DIVISOR: u16 = 2;
 /// (whose sag is `~scaled_ry × eye_curve / 100`, peaking near `scaled_ry`
 /// at curve = 100).
 const CLOSED_EYE_SAG_DIVISOR: i32 = 2;
-
-/// Number of polyline segments used to approximate one parabolic arc.
-/// 24 segments (25 points) reads as a smooth continuous curve at 320×240
-/// while the 25-point stack buffer in `draw_parabolic_arc` stays a 200-byte
-/// blip on the embassy render task.
-const ARC_SEGMENTS: i32 = 24;
 
 /// Outer halo diameter for the cheek "blush", in pixels. The cheek is
 /// drawn as two concentric circles (outer halo + inner core) to fake a
@@ -988,12 +982,22 @@ fn blend_blush(blush: u8, from: Rgb565, to: Rgb565) -> Rgb565 {
     )
 }
 
-/// Sample a parabolic arc into a stack-allocated 25-point polyline and
-/// draw it with `style`.
+/// Rasterise a parabolic arc as one vertical stroke per x column.
 ///
 /// `sag` is the vertical offset of the arc's midpoint relative to the
 /// baseline at `cy`, positive = middle below baseline, negative = above.
-/// `half_w` is the arc's half-width in pixels.
+/// `half_w` is the arc's half-width in pixels. The arc follows
+/// `y(x) = cy + sag * (1 - (x / half_w)²)` — the same curve the old
+/// 25-point `Polyline` sampled, evaluated exactly at every column.
+///
+/// Per-column fills replace the polyline because e-g's thick `Polyline`
+/// stroke computes per-scanline intersections against every segment,
+/// which dominated face draws: arc-eyed emotions (Happy / Sad, plus
+/// closed-eye blinks at any emotion) measured 40–77 ms per draw on
+/// device (r13 draw-hi probe) versus ~7 ms for square-eyed ones. Column
+/// rects land on the framebuffer's bulk `fill_solid` path, and the
+/// vertical stroke reads identically to the perpendicular one at these
+/// shallow sags.
 fn draw_parabolic_arc<D>(
     cx: i32,
     cy: i32,
@@ -1005,28 +1009,37 @@ fn draw_parabolic_arc<D>(
 where
     D: DrawTarget<Color = Rgb565>,
 {
-    // +1 so the array holds both endpoints. Fixed-size so it lives on
-    // the stack in a `no_std` build with no allocator.
-    const N: usize = ARC_SEGMENTS as usize + 1;
-    let mut points: [EgPoint; N] = [EgPoint::zero(); N];
-    let half_w_i = i32::from(half_w);
-    // Denominator for the (1 - u²) term. Precomputed once so the inner
-    // loop is three multiplies and three divides.
-    let n_sq = ARC_SEGMENTS * ARC_SEGMENTS;
-
-    for (i, slot) in points.iter_mut().enumerate() {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let i_i = i as i32;
-        // u_scaled spans -ARC_SEGMENTS..=+ARC_SEGMENTS, so (1 - u²)
-        // normalized by n_sq runs 0 → 1 → 0 across the arc.
-        let u_scaled = 2 * i_i - ARC_SEGMENTS;
-        let x = cx + u_scaled * half_w_i / ARC_SEGMENTS;
-        let bulge_num = n_sq - u_scaled * u_scaled;
-        let y = cy + sag * bulge_num / n_sq;
-        *slot = EgPoint::new(x, y);
+    let Some(color) = style.stroke_color else {
+        return Ok(());
+    };
+    let stroke_w = style.stroke_width;
+    if stroke_w == 0 {
+        return Ok(());
     }
+    #[allow(
+        clippy::cast_possible_wrap,
+        reason = "stroke width is a small u32; half of it fits in i32"
+    )]
+    let half_stroke = (stroke_w / 2) as i32;
 
-    Polyline::new(&points).into_styled(style).draw(target)
+    let half_w_i = i32::from(half_w);
+    // Denominator of the (1 - u²) term; guarded against half_w = 0.
+    let n_sq = half_w_i * half_w_i;
+
+    for dx in -half_w_i..=half_w_i {
+        let y = if n_sq == 0 {
+            cy
+        } else {
+            cy + sag * (n_sq - dx * dx) / n_sq
+        };
+        Rectangle::new(
+            EgPoint::new(cx + dx, y - half_stroke),
+            Size::new(1, stroke_w),
+        )
+        .into_styled(fill(color))
+        .draw(target)?;
+    }
+    Ok(())
 }
 
 /// Shared primitive: a horizontal line centered on `(cx, cy)` with half-width
@@ -1595,11 +1608,11 @@ mod tests {
 
     #[test]
     fn parabolic_arc_renders_continuous_full_width_curve() {
-        // The polyline rasterizes into a continuous run of pixels, so the
-        // covered x columns span the whole arc width with no interior
-        // gaps. half_w >= ARC_SEGMENTS keeps every sample step >= 1px so
-        // the curve never collapses onto a single column.
-        let half_w = u16::try_from(ARC_SEGMENTS).expect("ARC_SEGMENTS fits in u16");
+        // The per-column rasterizer emits one pixel run per column, so
+        // the covered x columns span the whole arc width with no
+        // interior gaps. 24 is the arc half-width the old 25-point
+        // polyline sampling used.
+        let half_w = 24u16;
         let (cx, cy) = (160, 110);
         let mut target = Capture::new();
         draw_parabolic_arc(cx, cy, half_w, 0, stroke(Rgb565::BLACK, 1), &mut target)
@@ -1686,7 +1699,7 @@ mod tests {
         draw_eye(&eye, 0, SCALE_DEFAULT, Rgb565::BLACK, &mut target)
             .expect("Capture is infallible");
 
-        // Negative sag lifts the polyline centerline midpoint to
+        // Negative sag lifts the arc centerline midpoint to
         // `cy + expected_sag` (above the baseline). The EYE_ARC_WIDTH
         // stroke spreads pixels further up, so the captured apex sits at
         // or above that centerline target.

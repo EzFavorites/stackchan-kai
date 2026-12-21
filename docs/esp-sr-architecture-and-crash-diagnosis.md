@@ -775,3 +775,21 @@ tmux kill-session -t scfmr
 - 自测：r11/r12 camera-off 日志 PASS；负例（预热后 draw=999999 → FAIL；预热内 → 跳过）符合预期；r13 531 s 日志因真实 watchdog/read_pose 事件 FAIL（门禁捕获到后段退化）。
 
 **构建副作用**：`just fmr` 里 `cd web && npm install` 在 npm 10.9.9 下会删除 `web/package-lock.json` 中的 `libc` 字段（30 行），每次烧录后需 `git checkout -- web/package-lock.json` 或改用 `npm ci`。
+
+### 15.9 r13 长跑退化根因：弧线原语渲染成本（2026-12-21 10:45–11:15）
+
+**现象回顾**：§15.8 记录 r13 在 469.7 s 起出现 draw 30–76 ms/帧、blit_n 12–28/窗口、loop 63–111 ms，伴随 imu period 21 ms、`read_pose timed out` 与 4 条 watchdog 告警，且无任何事件日志。
+
+**定位过程**（新增 `render: draw-hi` 单次超 15 ms 时转储完整 face 状态 + perf 行尾追加 `emo/dec/bub/pal/att`）：
+- 按表情分组的 draw p50：Happy(emo=1) **57.4 ms**、Sad 46.3 ms、Neutral 19.1 ms、Sleepy 6.9 ms、Surprised 7.7 ms。
+- 持续簇内部逐帧 delta 显示：`MouthFromAudio` 的 `mouth_open` 每帧变化（lip-sync），表情在 Happy↔Sleepy 间来回翻转并伴随整段 style tween；`DecoratorFromEmotion` 在 Happy 挂出 Heart。
+- 高成本 draw 的共同因子是 `draw_parabolic_arc`（弧线眼/笑弧嘴/闭眼弧）——e-g 0.8.2 的粗 `Polyline` 描边按 scanline 对全部 24 段做交点计算，单条弧 ~15 ms。方形眼（RoundedRectangle）与腮红（Circle）、椭圆（Ellipse）都走 `Scanline::draw → fill_solid`，而 framebuffer 的 `fill_solid` 上游已覆写为行 memset，均不是瓶颈。
+- 469.7 s 的"阶跃"不是泄漏或回归：房间光线/表情周期使表情轮到 Happy，lip-sync 又逐帧驱动重绘，弧线成本 × 每帧重绘叠加把 core-0 打满，watchdog 与 read_pose 超时都是它的下游。
+
+**修复**：`draw_parabolic_arc` 改为逐列竖笔（每 x 列一条 `stroke_w` 高的 `Rectangle`，走 `fill_solid` 批量路径）。数学上与原 25 点采样是同一条抛物线（逐列精确求值，无采样混叠）；竖直笔宽与垂直笔宽在浅弧（sag ≤ ~30 px / 220 px 宽）下视觉无差别。宿主测试全部为几何不变量断言（端点在基线、sag 符号、逐列连续覆盖、闭眼 apex、静默嘴 = 纯弧），无需改动即通过。
+
+**实测（camera disabled，~8 min，`/tmp/scfmr-ab.log`）**：
+- 按表情 draw：Sleepy p50 3.4 ms（原 6.9）、max 8.5 ms（原所有表情 max 76.8）；本轮房间暗、`EmotionFromAmbient` 钉住 Sleepy，未自然出现 Happy，但闭眼弧线闪烁（同一函数路径）由 37–42 ms 降至 ≤8.5 ms，直接验证修复。
+- `verify-perf` PASS 0 warning；loop p50 32 ms、p95 33、max 57（原 Happy 期 63–111）；0 PANIC、0 watchdog、0 read_pose 超时——§15.8 的连带异常全部消失。
+- perf 行新增尾字段 `emo/dec/bub/pal/att`（`Emotion::wire_byte`、装饰器/调色板/注意力索引），后续可用 check-perf 按表情归因成本；`draw-hi` 探针已移除。
+- 环境光暗房判定（<20 lux → Sleepy，>50 lux 唤醒）本身工作正常；白天验证表情周期时注意它会压制 EmotionCycle。

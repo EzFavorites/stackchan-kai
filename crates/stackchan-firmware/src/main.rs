@@ -1156,7 +1156,7 @@ async fn render_task(
             let bytes_avg = per_blit(perf_blit_bytes);
             let txn_avg = per_blit(perf_blit_txn);
             defmt::info!(
-                "render: perf frames={=u32} loop_ms_avg={=u64} blit_n={=u32} blit_us_avg={=u64} draw_us_avg={=u64} blit_active_us_avg={=u64} blit_spi_us_avg={=u64} blit_yield_us_avg={=u64} blit_bands_avg={=u64} blit_bytes_avg={=u64} blit_txn_avg={=u64}",
+                "render: perf frames={=u32} loop_ms_avg={=u64} blit_n={=u32} blit_us_avg={=u64} draw_us_avg={=u64} blit_active_us_avg={=u64} blit_spi_us_avg={=u64} blit_yield_us_avg={=u64} blit_bands_avg={=u64} blit_bytes_avg={=u64} blit_txn_avg={=u64} emo={=u8} dec={=u8} bub={=bool} pal={=u8} att={=u8}",
                 perf_frames,
                 elapsed_ms / u64::from(perf_frames),
                 perf_blits,
@@ -1168,6 +1168,11 @@ async fn render_task(
                 bands_avg,
                 bytes_avg,
                 txn_avg,
+                entity.mind.affect.emotion.wire_byte(),
+                probe_decorator_idx(entity.face.decorator.map(|d| d.kind)),
+                entity.face.bubble.is_some(),
+                probe_palette_idx(entity.face.palette),
+                probe_attention_idx(&entity.mind.attention),
             );
             perf_frames = 0;
             perf_blits = 0;
@@ -1226,6 +1231,51 @@ fn draw_toast_overlay(fb: &mut Framebuffer, toast: &toast::ToastDisplay) {
     let center = EgPoint::new(FB_WIDTH as i32 / 2, top_y + 18);
     let style = MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE);
     let _ = Text::with_alignment(toast.text.as_str(), center, style, Alignment::Center).draw(fb);
+}
+
+// Compact enum indices appended to the `render: perf` window line so
+// long-run logs can attribute draw/blit cost to the active face state
+// (emotion, decorator, palette, attention) without new channels.
+
+/// Map a decorator kind to a compact probe index.
+const fn probe_decorator_idx(d: Option<stackchan_core::decorator::Decorator>) -> u8 {
+    use stackchan_core::decorator::Decorator as D;
+    match d {
+        None => 0,
+        Some(D::Heart) => 1,
+        Some(D::Sweat) => 2,
+        Some(D::Dizzy) => 3,
+        Some(D::Ear) => 4,
+        Some(D::Pairing) => 5,
+        Some(D::Angry) => 6,
+        Some(D::Shy) => 7,
+        Some(D::Thinking) => 8,
+        Some(_) => u8::MAX,
+    }
+}
+
+/// Map an attention variant to a compact probe index.
+const fn probe_attention_idx(a: &Attention) -> u8 {
+    match a {
+        Attention::None => 0,
+        Attention::Listening { .. } => 1,
+        Attention::Thinking { .. } => 2,
+        Attention::Tracking { .. } => 3,
+        Attention::Point { .. } => 4,
+        _ => u8::MAX,
+    }
+}
+
+/// Map a palette preset to a compact probe index.
+const fn probe_palette_idx(p: stackchan_core::palette::Palette) -> u8 {
+    use stackchan_core::palette::Palette as P;
+    match p {
+        P::Default => 0,
+        P::Dark => 1,
+        P::Cute => 2,
+        P::Dog => 3,
+        _ => u8::MAX,
+    }
 }
 
 /// Draw a transient pairing-passkey banner across the top of the
