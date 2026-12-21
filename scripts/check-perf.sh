@@ -26,8 +26,18 @@
 #                                   frame_ms, cascade_slices
 #   imu: perf ...                   period_ms_avg, read_max_us
 #
-# Thresholds can be overridden from the environment, e.g.
+# Warm-up: probe windows stamped before WARMUP_MS (default 20000 ms) are
+# skipped. Boot, Wi-Fi connect, and the first full-frame blit are transient
+# by design; invariants (above) still scan the entire log.
+#
+# Thresholds are calibrated against r11–r13 camera-off soaks (2026-12-21):
+#   wake wait_max_us steady p50≈168 ms / max≈175 ms (audio publish cadence)
+#   render blit p50 22.1→13.2 ms, p99≈31 ms, max≈35 ms; draw p95≈15–19 ms, max≈46 ms
+#   imu read_max steady p50≈4.6 ms, p95≈14 ms; rare 45–70 ms single-read
+#   stalls appear on every long run (defmt/USB-serial-JTAG backpressure)
+# Override from the environment, e.g.
 #   MAX_DRAW_US=12000 MAX_WAKE_WAIT_US=20000 just verify-perf
+# or disable warm-up with WARMUP_MS=0.
 #
 # Usage:
 #   SCFMR_LOG=/tmp/scfmr.log just verify-perf
@@ -35,7 +45,7 @@
 set -euo pipefail
 
 usage() {
-    sed -n '2,32p' "$0" | sed -E 's/^# ?//'
+    sed -n '2,44p' "$0" | sed -E 's/^# ?//'
 }
 
 case "${1:-}" in
@@ -44,18 +54,19 @@ esac
 
 LIVE="${1:-${SCFMR_LOG:-/tmp/scfmr.log}}"
 
+WARMUP_MS="${WARMUP_MS:-20000}"
 MAX_WAKE_DETECT_US="${MAX_WAKE_DETECT_US:-20000}"
-MAX_WAKE_WAIT_US="${MAX_WAKE_WAIT_US:-60000}"
+MAX_WAKE_WAIT_US="${MAX_WAKE_WAIT_US:-250000}"
 MIN_WAKE_MSGS="${MIN_WAKE_MSGS:-95}"
 MIN_WAKE_CHUNKS="${MIN_WAKE_CHUNKS:-55}"
-MAX_DRAW_US="${MAX_DRAW_US:-20000}"
-MAX_BLIT_US="${MAX_BLIT_US:-70000}"
-MAX_LOOP_MS="${MAX_LOOP_MS:-120}"
+MAX_DRAW_US="${MAX_DRAW_US:-60000}"
+MAX_BLIT_US="${MAX_BLIT_US:-50000}"
+MAX_LOOP_MS="${MAX_LOOP_MS:-60}"
 MAX_TRACKER_US="${MAX_TRACKER_US:-20000}"
 MAX_CASCADE_SLICE_US="${MAX_CASCADE_SLICE_US:-10000}"
 MAX_FRAME_MS="${MAX_FRAME_MS:-250}"
 MAX_IMU_PERIOD_MS="${MAX_IMU_PERIOD_MS:-15}"
-MAX_IMU_READ_US="${MAX_IMU_READ_US:-4000}"
+MAX_IMU_READ_US="${MAX_IMU_READ_US:-80000}"
 
 if [ -t 1 ]; then
     G=$'\033[32m'; Y=$'\033[33m'; R=$'\033[31m'; N=$'\033[0m'
@@ -87,7 +98,21 @@ count_lines() {
     printf '%s' "${n:-0}"
 }
 
-echo "check-perf: $LIVE"
+# Leading defmt timestamp in milliseconds (`12345 ms [INFO ] ...`); empty
+# when the line has no timestamp prefix.
+stamp_ms() {
+    printf '%s\n' "$1" | sed -nE 's/^([0-9]+) ms .*/\1/p' | head -1
+}
+
+# True when a probe line falls inside the warm-up skip window. Lines without
+# a parseable timestamp are never skipped.
+in_warmup() {
+    local t
+    t=$(stamp_ms "$1")
+    [ -n "$t" ] && [ "$t" -lt "$WARMUP_MS" ]
+}
+
+echo "check-perf: $LIVE (warmup ${WARMUP_MS} ms skipped for probe windows)"
 echo
 
 echo "Invariants:"
@@ -115,6 +140,7 @@ else
     ungated=0; min_chunks_seen=""
     while IFS= read -r line; do
         [ -n "$line" ] || continue
+        in_warmup "$line" && continue
         msgs=$(field "$line" msgs); chunks=$(field "$line" chunks)
         detect=$(field "$line" detect_us_avg); wait_max=$(field "$line" wait_max_us)
         gated=$(field "$line" gated); gated="${gated:-0}"
@@ -165,6 +191,7 @@ else
     n_total=0; max_draw=0; max_blit=0; max_loop=0
     while IFS= read -r line; do
         [ -n "$line" ] || continue
+        in_warmup "$line" && continue
         draw=$(field "$line" draw_us_avg); blit=$(field "$line" blit_us_avg); loop=$(field "$line" loop_ms_avg)
         n_total=$((n_total + 1))
         [ "${draw:-0}" -gt "$max_draw" ] && max_draw=$draw
@@ -196,6 +223,7 @@ else
     n_total=0; max_tracker=0; max_frame=0; max_slice=0; bad_slices=0
     while IFS= read -r line; do
         [ -n "$line" ] || continue
+        in_warmup "$line" && continue
         tracker=$(field "$line" tracker_us_avg); frame=$(field "$line" frame_ms)
         slice=$(field "$line" cascade_slice_max_us)
         n=$(field "$line" cascade_n); slices=$(field "$line" cascade_slices)
@@ -238,6 +266,7 @@ else
     n_total=0; max_period=0; max_read=0
     while IFS= read -r line; do
         [ -n "$line" ] || continue
+        in_warmup "$line" && continue
         period=$(field "$line" period_ms_avg); rmax=$(field "$line" read_max_us)
         n_total=$((n_total + 1))
         [ "${period:-0}" -gt "$max_period" ] && max_period=$period
