@@ -62,8 +62,8 @@ use esp_hal::{
 };
 use micromath::F32Ext as _;
 use stackchan_core::voice::{Priority, Utterance};
-use static_cell::StaticCell;
 use stackchan_tts::{AudioSource, BakedBackend, RenderError, SpeechBackend};
+use static_cell::StaticCell;
 
 use crate::board::SharedI2c;
 
@@ -669,8 +669,7 @@ pub async fn run_audio_task(mut p: AudioPeripherals) -> ! {
     // RMS loop. Static (not on the task stack) because the embassy task
     // stack is tight; sized to one descriptor chunk so `pop` always makes
     // forward progress.
-    let scratch: &'static mut [u8; POP_SCRATCH_BYTES] =
-        SCRATCH_CELL.init([0u8; POP_SCRATCH_BYTES]);
+    let scratch: &'static mut [u8; POP_SCRATCH_BYTES] = SCRATCH_CELL.init([0u8; POP_SCRATCH_BYTES]);
 
     let i2s = match I2s::new(
         p.i2s,

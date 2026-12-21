@@ -248,10 +248,7 @@ fn quantize_mouth_open(v: f32) -> f32 {
         reason = "scaled ∈ (0, 64), truncation is lossless and fits u32"
     )]
     let floored = scaled as u32;
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "floored < 64, exact in f32"
-    )]
+    #[allow(clippy::cast_precision_loss, reason = "floored < 64, exact in f32")]
     let frac = scaled - floored as f32;
     let step = if frac >= 0.5 { floored + 1 } else { floored };
     if step == 0 {
@@ -260,10 +257,7 @@ fn quantize_mouth_open(v: f32) -> f32 {
     if step >= 64 {
         return 1.0;
     }
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "step ∈ 1..=63, exact in f32"
-    )]
+    #[allow(clippy::cast_precision_loss, reason = "step ∈ 1..=63, exact in f32")]
     let out = step as f32 / MOUTH_OPEN_QUANT_STEPS;
     out
 }
@@ -465,7 +459,8 @@ mod tests {
         }
         assert!(
             entity.face.mouth.mouth_open > 1.0 - TOL,
-            "expected settled ~1.0, got {}", entity.face.mouth.mouth_open
+            "expected settled ~1.0, got {}",
+            entity.face.mouth.mouth_open
         );
     }
 

@@ -116,7 +116,6 @@ pub async fn sntp_task(stack: Stack<'static>, rtc_bus: SharedI2cBus, servers: Ve
             super::snapshot::update_wifi(false, None);
         }
         state = link.changed().await;
-
     }
 }
 

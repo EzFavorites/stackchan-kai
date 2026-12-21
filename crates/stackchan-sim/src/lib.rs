@@ -192,6 +192,10 @@ impl RecordingHead {
     }
 }
 
+// `unused_async_trait_impl` exists only in clippy newer than the
+// pinned toolchain; `unknown_lints` keeps the intent visible there
+// without failing older toolchains under `-D warnings`.
+#[allow(unknown_lints)]
 #[allow(
     clippy::unused_async_trait_impl,
     reason = "RecordingHead records synchronously; the impl Future rewrite obscures the test double"

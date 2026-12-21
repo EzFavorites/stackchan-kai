@@ -29,8 +29,8 @@ use core::future::poll_fn;
 use core::task::Poll;
 
 use embassy_embedded_hal::shared_bus::I2cDeviceError;
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::waitqueue::MultiWakerRegistration;
 use embedded_hal_async::i2c::{ErrorType, I2c as AsyncI2c, Operation};
 use esp_hal::i2c::master::I2c;
@@ -56,11 +56,7 @@ struct LockState {
 impl LockState {
     /// Skip over consecutive cancelled tickets at `now_serving`.
     fn advance_past_cancelled(&mut self) {
-        while let Some(pos) = self
-            .cancelled
-            .iter()
-            .position(|&t| t == self.now_serving)
-        {
+        while let Some(pos) = self.cancelled.iter().position(|&t| t == self.now_serving) {
             self.cancelled.swap_remove(pos);
             self.now_serving = self.now_serving.wrapping_add(1);
         }

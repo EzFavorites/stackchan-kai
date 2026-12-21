@@ -135,7 +135,11 @@ impl AlignedFramer {
     }
 
     /// Feeds samples, invoking `on_chunk` once per completed aligned chunk.
-    fn push(&mut self, mut input: &[i16], mut on_chunk: impl FnMut(&mut [i16; WAKE_CHUNK_SAMPLES])) {
+    fn push(
+        &mut self,
+        mut input: &[i16],
+        mut on_chunk: impl FnMut(&mut [i16; WAKE_CHUNK_SAMPLES]),
+    ) {
         while !input.is_empty() {
             let count = (WAKE_CHUNK_SAMPLES - self.filled).min(input.len());
             self.chunk.0[self.filled..self.filled + count].copy_from_slice(&input[..count]);
@@ -193,11 +197,9 @@ pub async fn wake_word_task(enabled: bool, model: heapless::String<32>) -> ! {
         park_forever().await;
     }
 
-    let heap_free_before =
-        esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::Internal.into());
+    let heap_free_before = esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::Internal.into());
     let mut wakenet = setup_wakenet(&model).await;
-    let heap_free_after =
-        esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::Internal.into());
+    let heap_free_after = esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::Internal.into());
     defmt::info!(
         "wake-word: heap internal free before/after setup={=usize}/{=usize}",
         heap_free_before,
@@ -272,17 +274,23 @@ pub async fn wake_word_task(enabled: bool, model: heapless::String<32>) -> ! {
                         }
                         perf_chunks += 1;
                         match r {
-                        Ok(WakeNetState::Detected) => {
-                            detected = true;
-                            defmt::info!("wake-word: DETECTED (frame sequence={=u32})", frame.sequence);
-                        }
-                        Ok(WakeNetState::ChannelVerified) => {
-                            channel_verified += 1;
-                        }
-                        Ok(WakeNetState::NotDetected) => {}
-                        Err(e) => {
-                            defmt::warn!("wake-word: detect failed ({:?})", defmt::Debug2Format(&e));
-                        }
+                            Ok(WakeNetState::Detected) => {
+                                detected = true;
+                                defmt::info!(
+                                    "wake-word: DETECTED (frame sequence={=u32})",
+                                    frame.sequence
+                                );
+                            }
+                            Ok(WakeNetState::ChannelVerified) => {
+                                channel_verified += 1;
+                            }
+                            Ok(WakeNetState::NotDetected) => {}
+                            Err(e) => {
+                                defmt::warn!(
+                                    "wake-word: detect failed ({:?})",
+                                    defmt::Debug2Format(&e)
+                                );
+                            }
                         }
                     });
                 }
@@ -290,7 +298,11 @@ pub async fn wake_word_task(enabled: bool, model: heapless::String<32>) -> ! {
                 // 50 frames/s). Reports the cumulative ChannelVerified count
                 // so a stalled detector is distinguishable from a live one.
                 if frame.sequence % 100 == 0 {
-                    let avg_us = if perf_chunks == 0 { 0 } else { perf_detect_us / u64::from(perf_chunks) };
+                    let avg_us = if perf_chunks == 0 {
+                        0
+                    } else {
+                        perf_detect_us / u64::from(perf_chunks)
+                    };
                     let msg_n = perf_msgs.max(1);
                     defmt::info!(
                         "wake-word: consuming audio seq={=u32} channel_verified={=u32} detect_us_avg={=u64} detect_max_us={=u64} chunks={=u32} detect_total_us={=u64} msgs={=u32} wait_us_avg={=u64} wait_max_us={=u64} gated={=u32}",
